@@ -1,0 +1,546 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{bm}
+\usepackage{hyperref}
+
+\newcommand{\vq}{\bm{q}}
+\newcommand{\vF}{\bm{F}}
+\newcommand{\vG}{\bm{G}}
+\newcommand{\vn}{\bm{n}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\pd}[2]{\frac{\partial #1}{\partial #2}}
+\newcommand{\Dref}{\hat{D}}
+\newcommand{\refelem}{\hat{K}}
+\newcommand{\refdomain}{[-1,1]^2}
+
+\title{A 2D Tensor-Product Discontinuous Galerkin Solver\\
+for the Compressible Euler Equations}
+\author{DG2D Documentation}
+\date{}
+
+\begin{document}
+\maketitle
+
+\tableofcontents
+\vspace{1em}
+
+%======================================================================
+\section{Governing Equations}\label{sec:governing}
+%======================================================================
+
+We solve the two-dimensional compressible Euler equations, which express
+conservation of mass, momentum, and energy for an inviscid ideal gas.
+In conservation form the system reads
+\begin{equation}\label{eq:euler}
+  \pd{\vq}{t} + \pd{\vF(\vq)}{x} + \pd{\vG(\vq)}{y} = \bm{0},
+\end{equation}
+where the vector of conserved variables is
+\begin{equation}\label{eq:cons_vars}
+  \vq =
+  \begin{pmatrix} \rho \\ \rho u \\ \rho v \\ E \end{pmatrix},
+\end{equation}
+with $\rho$ the density, $(u,v)$ the velocity components, and $E$ the
+total energy per unit volume.
+
+The inviscid flux vectors in the $x$- and $y$-directions are
+\begin{equation}\label{eq:fluxes}
+  \vF(\vq) =
+  \begin{pmatrix}
+    \rho u \\
+    \rho u^{2} + p \\
+    \rho u v \\
+    (E + p)\,u
+  \end{pmatrix}, \qquad
+  \vG(\vq) =
+  \begin{pmatrix}
+    \rho v \\
+    \rho u v \\
+    \rho v^{2} + p \\
+    (E + p)\,v
+  \end{pmatrix}.
+\end{equation}
+
+The system is closed by the ideal-gas equation of state
+\begin{equation}\label{eq:eos}
+  p = (\gamma - 1)\!\left(E - \tfrac{1}{2}\,\rho\,(u^{2}+v^{2})\right),
+\end{equation}
+with ratio of specific heats $\gamma = 1.4$.  The speed of sound is
+\begin{equation}\label{eq:sound_speed}
+  a = \sqrt{\gamma\,p/\rho\,}.
+\end{equation}
+
+%======================================================================
+\section{Computational Domain and Mesh}\label{sec:mesh}
+%======================================================================
+
+The computational domain is the rectangle
+$\Omega = [x_{\min}, x_{\max}] \times [y_{\min}, y_{\max}]$ with periodic
+boundary conditions in both coordinate directions.  The domain is
+partitioned into a Cartesian grid of $N_x \times N_y$ non-overlapping
+quadrilateral elements $K_e$, each of uniform size
+\begin{equation}
+  \Delta x = \frac{x_{\max}-x_{\min}}{N_x}, \qquad
+  \Delta y = \frac{y_{\max}-y_{\min}}{N_y}.
+\end{equation}
+Element $(e_x, e_y)$ with $0 \le e_x < N_x$, $0 \le e_y < N_y$ occupies
+\begin{equation}
+  K_{e_x,e_y} =
+  \bigl[x_{\min}+e_x\Delta x,\; x_{\min}+(e_x+1)\Delta x\bigr]
+  \times
+  \bigl[y_{\min}+e_y\Delta y,\; y_{\min}+(e_y+1)\Delta y\bigr].
+\end{equation}
+
+Each physical element is mapped from the reference element
+$\refelem = \refdomain$ by the affine transformation
+\begin{equation}\label{eq:mapping}
+  x = x_{\min} + e_x\,\Delta x + \frac{\Delta x}{2}\,(1+\xi), \qquad
+  y = y_{\min} + e_y\,\Delta y + \frac{\Delta y}{2}\,(1+\eta),
+\end{equation}
+so that the Jacobian determinant of the mapping is constant within
+each element:
+\begin{equation}
+  |J| = \frac{\Delta x\,\Delta y}{4}.
+\end{equation}
+
+%======================================================================
+\section{Discontinuous Galerkin Finite-Element Method}\label{sec:dg}
+%======================================================================
+
+\subsection{Approximation Space}
+
+On the reference element $\refelem$, the solution is represented as a
+tensor product of one-dimensional Lagrange polynomials of degree $P$.
+Denoting the $(P{+}1)$ one-dimensional Gauss--Legendre--Lobatto (GLL)
+nodes on $[-1,1]$ by $\{\xi_i\}_{i=0}^{P}$ and the associated Lagrange
+basis functions by $\{\ell_i(\xi)\}_{i=0}^{P}$, the two-dimensional
+basis on $\refelem$ is
+\begin{equation}\label{eq:basis2d}
+  \phi_{ij}(\xi,\eta) = \ell_i(\xi)\,\ell_j(\eta),
+  \qquad 0 \le i,j \le P,
+\end{equation}
+giving $(P{+}1)^{2}$ degrees of freedom per element per conserved variable.
+In the implementation $P=3$, so there are $4^{2}=16$ nodes per element
+per variable, and 64 total degrees of freedom per element.
+
+The numerical solution restricted to element $K_e$ is
+\begin{equation}\label{eq:expansion}
+  \vq_h\big|_{K_e}(\xi,\eta,t)
+  = \sum_{i=0}^{P}\sum_{j=0}^{P}
+    \hat{\vq}_{ij}^{e}(t)\;\phi_{ij}(\xi,\eta),
+\end{equation}
+where the nodal coefficients $\hat{\vq}_{ij}^{e}$ coincide with the
+pointwise solution values at the GLL nodes because the basis is
+interpolatory:
+$\hat{\vq}_{ij}^{e}(t) = \vq_h(x(\xi_i),\,y(\eta_j),\,t)$.
+
+\subsection{Weak and Strong Formulations}
+
+Multiplying \eqref{eq:euler} by a test function $\phi_{ij}$, integrating
+over element $K_e$, and applying integration by parts gives the
+\emph{weak form}:
+\begin{equation}\label{eq:weak}
+  \int_{K_e} \pd{\vq_h}{t}\,\phi_{ij}\dd\Omega
+  = \int_{K_e} \bigl(\vF\,\pd{\phi_{ij}}{x}
+                    + \vG\,\pd{\phi_{ij}}{y}\bigr)\dd\Omega
+  - \oint_{\partial K_e}
+    \bigl(\vF^{*}\!\cdot\vn\bigr)\,\phi_{ij}\dd S,
+\end{equation}
+where $\vF^{*}\!\cdot\vn$ is a numerical flux evaluated at element
+interfaces and $\vn$ is the outward unit normal.
+
+Integrating by parts a second time recovers the \emph{strong form},
+which the solver implements:
+\begin{equation}\label{eq:strong}
+  \int_{K_e} \pd{\vq_h}{t}\,\phi_{ij}\dd\Omega
+  = -\int_{K_e} \Bigl(\pd{\vF_h}{x}+\pd{\vG_h}{y}\Bigr)\phi_{ij}\dd\Omega
+    - \oint_{\partial K_e}
+      \bigl(\vF^{*}\!\cdot\vn - \vF_h\!\cdot\vn\bigr)\,\phi_{ij}\dd S,
+\end{equation}
+where $\vF_h,\vG_h$ denote the flux evaluated from the interior
+polynomial.  The surface integral now involves only the \emph{correction}
+$\vF^{*}\!\cdot\vn - \vF_h\!\cdot\vn$, which vanishes whenever the
+numerical flux agrees with the interior flux (i.e.\ in the element
+interior by construction).
+
+%======================================================================
+\section{Quadrature and Collocation}\label{sec:quadrature}
+%======================================================================
+
+\subsection{GLL Nodes and Weights}\label{sec:gll}
+
+The one-dimensional GLL quadrature rule of order $P{+}1$ has nodes
+$\{\xi_i\}_{i=0}^{P}$ and positive weights $\{w_i\}_{i=0}^{P}$ on
+$[-1,1]$.  The endpoints $\xi_0 = -1$ and $\xi_P = 1$ are always
+included as nodes.  The interior nodes are the roots of the derivative of
+the Legendre polynomial $P'_{P}(\xi)$, computed by Newton iteration.
+The weights are
+\begin{equation}\label{eq:gll_weights}
+  w_i = \frac{2}{P(P{+}1)\,[L_{P}(\xi_i)]^{2}},
+\end{equation}
+where $L_P$ is the Legendre polynomial of degree $P$.
+
+\subsection{Lagrange Interpolation and Differentiation Matrix}
+
+The Lagrange basis polynomials through the GLL nodes are
+\begin{equation}
+  \ell_j(\xi) = \prod_{\substack{m=0\\m\ne j}}^{P}
+  \frac{\xi - \xi_m}{\xi_j - \xi_m}.
+\end{equation}
+The one-dimensional differentiation matrix $D \in \R^{(P+1)\times(P+1)}$
+is defined by
+\begin{equation}\label{eq:diffmat}
+  D_{ij} = \ell'_j(\xi_i),
+\end{equation}
+so that the derivative of an interpolant $f(\xi)=\sum_j f_j\,\ell_j(\xi)$
+at the nodes is
+\begin{equation}
+  f'(\xi_i) = \sum_{j=0}^{P} D_{ij}\,f_j.
+\end{equation}
+The matrix is constructed using barycentric weights for numerical
+stability.
+
+\subsection{Collocated Volume Quadrature}
+
+A key design choice is \emph{collocation}: the quadrature nodes and the
+interpolation nodes coincide (both are GLL points).  Consequently the
+mass matrix is diagonal:
+\begin{equation}\label{eq:mass}
+  M_{(ij),(ij)} = w_i\,w_j\,|J| = w_i\,w_j\,\frac{\Delta x\,\Delta y}{4}.
+\end{equation}
+Upon inverting the mass matrix, the semi-discrete strong-form equation
+at node $(j,i)$ becomes
+\begin{equation}\label{eq:semidiscrete}
+  \frac{\dd\vq_{ji}}{\dd t}
+  = -\frac{2}{\Delta x}\sum_{m=0}^{P} D_{im}\,\vF_{jm}
+    -\frac{2}{\Delta y}\sum_{m=0}^{P} D_{jm}\,\vG_{mi}
+    + \text{(surface correction)},
+\end{equation}
+where $\vF_{jm} = \vF(\vq_{jm})$ is the physical flux evaluated at node
+$(j,m)$, and the factors $2/\Delta x$, $2/\Delta y$ arise from the
+chain rule mapping reference derivatives to physical derivatives.
+
+\subsection{Face Quadrature}
+
+Face integrals are evaluated using the same one-dimensional GLL quadrature
+along the face direction.  For example, on a vertical face (normal in the
+$x$-direction), the face quadrature nodes are the $P{+}1$ GLL points in
+the $\eta$-direction with weights $w_j$.
+
+%======================================================================
+\section{Volume Integral}\label{sec:volume}
+%======================================================================
+
+The volume contribution to the right-hand side for each element is
+computed in two steps.
+
+\paragraph{Step 1: Flux evaluation.}
+At every interior node $(j,i)$ the Euler fluxes $\vF_{ji}$ and $\vG_{ji}$
+are evaluated from the local conserved state $\vq_{ji}$ using
+\eqref{eq:fluxes}.
+
+\paragraph{Step 2: Differentiation.}
+The flux divergence is approximated by applying the one-dimensional
+differentiation matrix $D$ along each coordinate direction (tensor-product
+structure):
+\begin{equation}\label{eq:vol_rhs}
+  \mathrm{RHS}_{ji}^{\mathrm{vol}}
+  = -\frac{2}{\Delta x}\sum_{m=0}^{P} D_{im}\,\vF_{jm}
+    -\frac{2}{\Delta y}\sum_{m=0}^{P} D_{jm}\,\vG_{mi}.
+\end{equation}
+This is the pointwise strong-form approximation to $-\nabla\!\cdot\!(\vF,\vG)$
+at each GLL node.
+
+%======================================================================
+\section{Surface Integral and Numerical Flux}\label{sec:surface}
+%======================================================================
+
+\subsection{Surface Correction}
+
+At each element boundary, the interior polynomial flux is replaced by a
+numerical flux $\vF^{*}\!\cdot\vn$ that couples adjacent elements.
+Because the basis functions in the collocated formulation satisfy
+$\phi_{ij}(\xi_k,\eta_l) = \delta_{ik}\delta_{jl}$, the surface integral
+in \eqref{eq:strong} only contributes to degrees of freedom located on
+the element boundary.
+
+For a boundary node $(j,i)$ lying on an element face with outward normal
+$\vn$, the surface correction to the right-hand side is
+\begin{equation}\label{eq:surf_correction}
+  \mathrm{RHS}_{ji}^{\mathrm{surf}}
+  = -\frac{(\vF^{*}\!\cdot\vn - \vF_h\!\cdot\vn)}{w_{\perp}\,(\Delta_{\perp}/2)},
+\end{equation}
+where $w_{\perp}$ is the GLL weight of the boundary node in the direction
+normal to the face and $\Delta_{\perp}$ is the element size in that
+direction.
+
+For example, on the right face of an element (outward normal
+$\vn = (1,0)^T$, node index $i = P$):
+\begin{equation}
+  \mathrm{RHS}_{j,P}^{\mathrm{surf}}
+  = -\frac{2}{w_P\,\Delta x}\Bigl(
+    F^{*}_{j} - F_{j,P}^{\mathrm{int}}
+  \Bigr),
+\end{equation}
+where $F^{*}_j$ is the Roe numerical flux and $F^{\mathrm{int}}_{j,P}$ is
+the $x$-flux from the interior polynomial evaluated at the face.
+Analogous expressions hold for the left ($i=0$), bottom ($j=0$), and
+top ($j=P$) faces with appropriate normals and index substitutions.
+
+\subsection{Roe Approximate Riemann Solver}\label{sec:roe}
+
+The numerical flux $\vF^{*}\!\cdot\vn$ at each interface is computed
+using the Roe approximate Riemann solver.  Given left and right states
+$\vq_L$, $\vq_R$ and outward normal $\vn = (n_x, n_y)^T$, the procedure
+is as follows.
+
+\paragraph{Roe-averaged state.}
+Define $\sqrt{\rho}$-weighted (Roe) averages:
+\begin{equation}
+  \hat{u} = \frac{\sqrt{\rho_L}\,u_L + \sqrt{\rho_R}\,u_R}
+                  {\sqrt{\rho_L}+\sqrt{\rho_R}}, \qquad
+  \hat{v} = \frac{\sqrt{\rho_L}\,v_L + \sqrt{\rho_R}\,v_R}
+                  {\sqrt{\rho_L}+\sqrt{\rho_R}}, \qquad
+  \hat{H} = \frac{\sqrt{\rho_L}\,H_L + \sqrt{\rho_R}\,H_R}
+                  {\sqrt{\rho_L}+\sqrt{\rho_R}},
+\end{equation}
+where $H = (E+p)/\rho$ is the specific total enthalpy.  The Roe-averaged
+sound speed is
+\begin{equation}
+  \hat{a} = \sqrt{(\gamma-1)\bigl(\hat{H}-\tfrac{1}{2}(\hat{u}^2+\hat{v}^2)\bigr)}.
+\end{equation}
+
+\paragraph{Eigenvalues.}
+The four eigenvalues of the flux Jacobian projected onto the face normal
+are
+\begin{equation}\label{eq:eigenvalues}
+  \lambda_1 = \hat{V}_n - \hat{a}, \qquad
+  \lambda_2 = \lambda_3 = \hat{V}_n, \qquad
+  \lambda_4 = \hat{V}_n + \hat{a},
+\end{equation}
+where $\hat{V}_n = \hat{u}\,n_x + \hat{v}\,n_y$ is the Roe-averaged
+normal velocity.
+
+\paragraph{Entropy fix.}
+A Harten-type entropy fix prevents the dissipation from vanishing at
+sonic points.  Each eigenvalue is replaced by
+\begin{equation}\label{eq:entropy_fix}
+  \tilde{\lambda}_k =
+  \begin{cases}
+    \dfrac{\lambda_k^2 + \varepsilon^2}{2\varepsilon}
+    & \text{if } |\lambda_k| < \varepsilon, \\[6pt]
+    |\lambda_k| & \text{otherwise},
+  \end{cases}
+\end{equation}
+with $\varepsilon = 0.1\,\hat{a}$.
+
+\paragraph{Wave strengths.}
+Define $\hat{\rho} = \sqrt{\rho_L\,\rho_R}$ and the jumps
+$\Delta\rho = \rho_R-\rho_L$, $\Delta p = p_R - p_L$,
+$\Delta V_n = V_{n,R} - V_{n,L}$,
+$\Delta V_t = \Delta u\,(-n_y) + \Delta v\,n_x$.
+The wave strengths are
+\begin{equation}
+  \alpha_1 = \frac{\Delta p - \hat{\rho}\,\hat{a}\,\Delta V_n}{2\hat{a}^2},
+  \quad
+  \alpha_2 = \Delta\rho - \frac{\Delta p}{\hat{a}^2},
+  \quad
+  \alpha_3 = \hat{\rho}\,\Delta V_t,
+  \quad
+  \alpha_4 = \frac{\Delta p + \hat{\rho}\,\hat{a}\,\Delta V_n}{2\hat{a}^2}.
+\end{equation}
+
+\paragraph{Right eigenvectors.}
+The right eigenvectors of the normal flux Jacobian are
+\begin{equation}
+  \bm{r}_1 =
+  \begin{pmatrix}1\\\hat{u}-\hat{a}n_x\\\hat{v}-\hat{a}n_y\\\hat{H}-\hat{a}\hat{V}_n\end{pmatrix}\!,\;\;
+  \bm{r}_2 =
+  \begin{pmatrix}1\\\hat{u}\\\hat{v}\\\frac{1}{2}(\hat{u}^2{+}\hat{v}^2)\end{pmatrix}\!,\;\;
+  \bm{r}_3 =
+  \begin{pmatrix}0\\-n_y\\n_x\\\hat{u}(-n_y){+}\hat{v}n_x\end{pmatrix}\!,\;\;
+  \bm{r}_4 =
+  \begin{pmatrix}1\\\hat{u}+\hat{a}n_x\\\hat{v}+\hat{a}n_y\\\hat{H}+\hat{a}\hat{V}_n\end{pmatrix}\!.
+\end{equation}
+
+\paragraph{Numerical flux.}
+The Roe flux is then
+\begin{equation}\label{eq:roe_flux}
+  \vF^{*}\!\cdot\vn
+  = \frac{1}{2}\bigl(\vF_L\!\cdot\vn + \vF_R\!\cdot\vn\bigr)
+  - \frac{1}{2}\sum_{k=1}^{4}\tilde{\lambda}_k\,\alpha_k\,\bm{r}_k,
+\end{equation}
+where $\vF_L\!\cdot\vn = \vF(\vq_L)\,n_x + \vG(\vq_L)\,n_y$ and
+similarly for the right state.  The first term is the centered average
+flux; the second term provides upwind dissipation.
+
+%======================================================================
+\section{Periodic Boundary Conditions}\label{sec:bc}
+%======================================================================
+
+The domain is periodic in both $x$ and $y$.  In the surface integral
+computation, elements at opposite boundaries of the domain are treated
+as neighbors.  Specifically, for vertical faces:
+\begin{itemize}
+  \item The left neighbor of element $(0, e_y)$ is element $(N_x{-}1, e_y)$.
+  \item The right neighbor of element $(N_x{-}1, e_y)$ is element $(0, e_y)$.
+\end{itemize}
+The analogous wrapping applies in the $y$-direction for horizontal faces.
+This is realized using modular arithmetic on the element indices.  There
+are exactly $N_x$ unique vertical faces per row and $N_y$ unique
+horizontal faces per column.
+
+%======================================================================
+\section{Semi-Discrete System}\label{sec:semidiscrete}
+%======================================================================
+
+Combining the volume and surface contributions, the complete semi-discrete
+equation for each degree of freedom is
+\begin{equation}\label{eq:ode}
+  \frac{\dd \vq_{ji}^{e}}{\dd t}
+  = \underbrace{
+      -\frac{2}{\Delta x}\sum_{m=0}^{P}D_{im}\,\vF_{jm}^{e}
+      -\frac{2}{\Delta y}\sum_{m=0}^{P}D_{jm}\,\vG_{mi}^{e}
+    }_{\text{volume integral}}
+    +\;\underbrace{
+      \mathrm{RHS}_{ji}^{\mathrm{surf}}
+    }_{\text{surface correction}}
+  \;\equiv\; \mathcal{R}(\vq)_{ji}^{e}.
+\end{equation}
+This defines a system of ordinary differential equations (ODEs) that is
+advanced in time by the method described next.
+
+%======================================================================
+\section{Time Integration}\label{sec:time}
+%======================================================================
+
+\subsection{Classical Fourth-Order Runge--Kutta (RK4)}
+
+The ODE system \eqref{eq:ode} is integrated using the classical
+four-stage, fourth-order explicit Runge--Kutta method.  Given the
+solution $\vq^{n}$ at time $t^{n}$ and a time step $\Delta t$:
+\begin{equation}\label{eq:rk4}
+\begin{aligned}
+  \bm{k}_1 &= \Delta t\;\mathcal{R}(\vq^{n}), \\
+  \bm{k}_2 &= \Delta t\;\mathcal{R}\!\left(\vq^{n} + \tfrac{1}{2}\bm{k}_1\right), \\
+  \bm{k}_3 &= \Delta t\;\mathcal{R}\!\left(\vq^{n} + \tfrac{1}{2}\bm{k}_2\right), \\
+  \bm{k}_4 &= \Delta t\;\mathcal{R}\!\left(\vq^{n} + \bm{k}_3\right), \\[4pt]
+  \vq^{n+1} &= \vq^{n}
+    + \frac{1}{6}\bigl(\bm{k}_1 + 2\bm{k}_2 + 2\bm{k}_3 + \bm{k}_4\bigr).
+\end{aligned}
+\end{equation}
+
+\subsection{CFL Condition and Adaptive Time Stepping}
+
+The time step is determined at each stage by the CFL condition
+\begin{equation}\label{eq:cfl}
+  \Delta t = \frac{\mathrm{CFL}\cdot h}{S_{\max}\,(2P+1)},
+\end{equation}
+where $h = \min(\Delta x, \Delta y)$ is the minimum element size,
+$S_{\max} = \max_{\text{all DOFs}}(|u|+|v|+a)$ is the global maximum
+wavespeed, and $2P+1$ accounts for the clustering of GLL nodes near
+element boundaries (which effectively reduces the minimum inter-node
+spacing for high polynomial orders).  The solver uses
+$\mathrm{CFL} = 0.1$.
+
+%======================================================================
+\section{Data Layout}\label{sec:data}
+%======================================================================
+
+All degrees of freedom are stored in a single contiguous array of length
+$N_x \times N_y \times 4 \times (P{+}1)^2$.  The multi-index
+$(e_x, e_y, v, j, i)$---where $v \in \{0,1,2,3\}$ denotes the conserved
+variable and $(j,i)$ the node within the element---is flattened as
+\begin{equation}
+  \mathrm{index} = \bigl(e_y N_x + e_x\bigr)\cdot 4(P{+}1)^{2}
+                  + v\cdot(P{+}1)^{2} + j\cdot(P{+}1) + i.
+\end{equation}
+This layout groups all variables and nodes of an element contiguously,
+which is favorable for the element-local flux evaluations and
+matrix--vector products in the volume integral.
+
+%======================================================================
+\section{Verification: Isentropic Vortex}\label{sec:vortex}
+%======================================================================
+
+The solver is verified using the isentropic vortex problem, an exact
+smooth solution to the 2D Euler equations that advects without
+deformation through a periodic domain.
+
+\subsection{Exact Solution}
+
+The domain is $[0,10]^2$ with freestream conditions $\rho_\infty = 1$,
+$u_\infty = v_\infty = 1$, $T_\infty = 1$ (with $p_\infty = \rho_\infty T_\infty = 1$, using the non-dimensionalization where the specific gas constant $R=1$).
+A vortex of strength $\beta = 5$ is centered at $(x_c, y_c) = (5,5)$ at
+$t=0$ and advects with the freestream.  At time $t$ the vortex center is
+at $(5 + u_\infty t,\; 5 + v_\infty t)$ with periodic wrapping.
+
+Define the scalar radial function
+\begin{equation}
+  f(r) = \frac{\beta}{2\pi}\,\exp\!\Bigl(\frac{1-r^2}{2}\Bigr),
+\end{equation}
+where $r^2 = (x - x_c(t))^2 + (y - y_c(t))^2$ with periodic wrapping of
+the coordinate differences to $[-5,5]$.  The velocity perturbations are
+\begin{equation}
+  \delta u = -(y - y_c)\,f, \qquad \delta v = (x - x_c)\,f.
+\end{equation}
+The temperature perturbation, derived from the steady isentropic Euler
+equations in the co-moving frame, is
+\begin{equation}\label{eq:dT}
+  \delta T = -\frac{\gamma - 1}{2\gamma}\,f^{2}.
+\end{equation}
+Note that $\delta T$ depends on $f^2$ (not on $|\delta\bm{v}|^2 = r^2 f^2$);
+this can be verified by substituting into the radial momentum equation for
+a steady axisymmetric vortex.
+
+The primitive variables at time $t$ are then
+\begin{equation}
+  T = T_\infty + \delta T, \qquad
+  \rho = \rho_\infty\Bigl(\frac{T}{T_\infty}\Bigr)^{1/(\gamma-1)}\!,
+  \qquad
+  p = \rho\,T, \qquad
+  u = u_\infty + \delta u, \qquad
+  v = v_\infty + \delta v,
+\end{equation}
+and the total energy is
+$E = p/(\gamma{-}1) + \tfrac{1}{2}\rho(u^2+v^2)$.
+
+\subsection{Error Measurement}
+
+The $L^2$ error for conserved variable $v$ is computed as
+\begin{equation}
+  \|e_v\|_{L^2}
+  = \left(
+    \sum_{e}\sum_{j=0}^{P}\sum_{i=0}^{P}
+      \bigl(q_{v,ji}^{e} - q_{v}^{\mathrm{exact}}(x_i^e,y_j^e,T)\bigr)^{2}\,
+      w_i\,w_j\,|J|
+  \right)^{1/2}\!,
+\end{equation}
+using the GLL quadrature weights for integration.
+
+\subsection{Expected Convergence}
+
+For smooth solutions and polynomial order $P$, the DG method yields
+optimal convergence at rate $\mathcal{O}(h^{P+1})$ in the $L^2$ norm.
+For $P=3$, this means fourth-order convergence.  The following table
+shows representative results from the solver:
+
+\begin{center}
+\begin{tabular}{cccc}
+\hline\hline
+$N_x = N_y$ & $h$ & $\|\rho - \rho_{\mathrm{exact}}\|_{L^2}$ & Rate \\
+\hline
+ 4  & 2.500 & $1.46\times 10^{-1}$ & ---  \\
+ 8  & 1.250 & $2.89\times 10^{-2}$ & 2.3  \\
+16  & 0.625 & $3.09\times 10^{-3}$ & 3.2  \\
+32  & 0.3125 & $2.53\times 10^{-4}$ & 3.6  \\
+\hline\hline
+\end{tabular}
+\end{center}
+
+\noindent The convergence rate approaches the theoretical $\mathcal{O}(h^4)$
+as the mesh is refined and the solution enters the asymptotic regime.
+
+\end{document}

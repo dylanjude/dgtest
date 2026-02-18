@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/dg2d.dir/src/main.cpp.o CMakeFiles/dg2d.dir/src/DGSolver.cpp.o CMakeFiles/dg2d.dir/src/Kernels.cpp.o -o dg2d 
