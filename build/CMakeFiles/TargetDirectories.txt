@@ -1,3 +1,0 @@
-/home/dylan/codes/dg2d/build/CMakeFiles/dg2d.dir
-/home/dylan/codes/dg2d/build/CMakeFiles/edit_cache.dir
-/home/dylan/codes/dg2d/build/CMakeFiles/rebuild_cache.dir

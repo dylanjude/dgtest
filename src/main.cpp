@@ -7,87 +7,95 @@
 // Isentropic vortex parameters
 static constexpr double gamma_ = 1.4;
 static constexpr double vortex_beta = 5.0;   // vortex strength
-static constexpr double Minf = 0.0;          // freestream Mach (u_inf, v_inf)
 static constexpr double u_inf = 1.0;
 static constexpr double v_inf = 1.0;
-static constexpr double T_inf = 1.0;         // freestream temperature (p/(rho*R))
+static constexpr double w_inf = 1.0;         // uniform z-velocity
+static constexpr double T_inf = 1.0;         // freestream temperature
 static constexpr double rho_inf = 1.0;
 
-// Isentropic vortex exact solution at time t
-static void vortexExact(double x, double y, double t, double* q) {
+// 3D isentropic vortex exact solution at time t
+// Vortex in the xy-plane, uniform in z with w_inf
+static void vortexExact(double x, double y, double z, double t, double* q) {
+    (void)z; // vortex is uniform in z
+
     // Vortex centered at (x0 + u_inf*t, y0 + v_inf*t)
     double x0 = 5.0 + u_inf * t;
     double y0 = 5.0 + v_inf * t;
 
-    // Periodic domain [0, 10] x [0, 10] — wrap
-    double dx = x - x0;
-    double dy = y - y0;
-    // Wrap to [-5, 5]
-    dx = dx - 10.0 * std::round(dx / 10.0);
-    dy = dy - 10.0 * std::round(dy / 10.0);
+    // Periodic domain [0, 10]^3 — wrap xy
+    double ddx = x - x0;
+    double ddy = y - y0;
+    ddx = ddx - 10.0 * std::round(ddx / 10.0);
+    ddy = ddy - 10.0 * std::round(ddy / 10.0);
 
-    double r2 = dx * dx + dy * dy;
+    double r2 = ddx * ddx + ddy * ddy;
     double f = vortex_beta / (2.0 * M_PI) * std::exp(0.5 * (1.0 - r2));
 
-    double du = -dy * f;
-    double dv =  dx * f;
+    double du = -ddy * f;
+    double dv =  ddx * f;
 
     double dT = -(gamma_ - 1.0) / (2.0 * gamma_) * (f * f);
 
     double T = T_inf + dT;
     double rho = rho_inf * std::pow(T / T_inf, 1.0 / (gamma_ - 1.0));
-    double p = rho * T; // p = rho * R * T, with R=1 in non-dim
+    double p = rho * T;
 
     double u = u_inf + du;
     double v = v_inf + dv;
-    double E = p / (gamma_ - 1.0) + 0.5 * rho * (u * u + v * v);
+    double w = w_inf;
+    double E = p / (gamma_ - 1.0) + 0.5 * rho * (u*u + v*v + w*w);
 
     q[0] = rho;
     q[1] = rho * u;
     q[2] = rho * v;
-    q[3] = E;
+    q[3] = rho * w;
+    q[4] = E;
 }
 
 int main(int argc, char* argv[]) {
-    int Nx = 8, Ny = 8;
+    int Nx = 8, Ny = 8, Nz = 2;
     if (argc > 1) Nx = std::atoi(argv[1]);
     if (argc > 2) Ny = std::atoi(argv[2]);
+    if (argc > 3) Nz = std::atoi(argv[3]);
 
     int P = 3;
     double xmin = 0.0, xmax = 10.0;
     double ymin = 0.0, ymax = 10.0;
+    double zmin = 0.0, zmax = 10.0;
     double T_final = 2.0;
     double CFL = 0.1;
 
-    std::printf("2D DG Euler Solver — Isentropic Vortex\n");
-    std::printf("  Nx=%d, Ny=%d, P=%d\n", Nx, Ny, P);
-    std::printf("  Domain: [%.1f, %.1f] x [%.1f, %.1f]\n", xmin, xmax, ymin, ymax);
+    std::printf("3D DG Euler Solver — Isentropic Vortex\n");
+    std::printf("  Nx=%d, Ny=%d, Nz=%d, P=%d\n", Nx, Ny, Nz, P);
+    std::printf("  Domain: [%.1f, %.1f]^3\n", xmin, xmax);
     std::printf("  T_final = %.2f, CFL = %.3f\n", T_final, CFL);
 
-    DGSolver solver(Nx, Ny, P, xmin, xmax, ymin, ymax);
+    DGSolver solver(Nx, Ny, Nz, P, xmin, xmax, ymin, ymax, zmin, zmax);
 
     // Set initial condition
-    solver.setInitialCondition([](double x, double y, double* q) {
-        vortexExact(x, y, 0.0, q);
+    solver.setInitialCondition([](double x, double y, double z, double* q) {
+        vortexExact(x, y, z, 0.0, q);
     });
 
     // Run
     solver.run(T_final, CFL);
 
     // Compute L2 error against exact solution at T_final
-    auto exact_at_T = [&](double x, double y, double* q) {
-        vortexExact(x, y, T_final, q);
+    auto exact_at_T = [&](double x, double y, double z, double* q) {
+        vortexExact(x, y, z, T_final, q);
     };
 
-    double err_rho = solver.computeL2Error(exact_at_T, 0);
+    double err_rho  = solver.computeL2Error(exact_at_T, 0);
     double err_rhou = solver.computeL2Error(exact_at_T, 1);
     double err_rhov = solver.computeL2Error(exact_at_T, 2);
-    double err_E = solver.computeL2Error(exact_at_T, 3);
+    double err_rhow = solver.computeL2Error(exact_at_T, 3);
+    double err_E    = solver.computeL2Error(exact_at_T, 4);
 
     std::printf("\nL2 Errors at T = %.2f:\n", T_final);
     std::printf("  rho:   %.6e\n", err_rho);
     std::printf("  rho*u: %.6e\n", err_rhou);
     std::printf("  rho*v: %.6e\n", err_rhov);
+    std::printf("  rho*w: %.6e\n", err_rhow);
     std::printf("  E:     %.6e\n", err_E);
 
     // Convergence info
