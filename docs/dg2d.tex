@@ -151,8 +151,7 @@ over element $K_e$, and applying integration by parts gives the
 where $\vF^{*}\!\cdot\vn$ is a numerical flux evaluated at element
 interfaces and $\vn$ is the outward unit normal.
 
-Integrating by parts a second time recovers the \emph{strong form},
-which the solver implements:
+Integrating by parts a second time recovers the \emph{strong form}:
 \begin{equation}\label{eq:strong}
   \int_{K_e} \pd{\vq_h}{t}\,\phi_{ij}\dd\Omega
   = -\int_{K_e} \Bigl(\pd{\vF_h}{x}+\pd{\vG_h}{y}\Bigr)\phi_{ij}\dd\Omega
@@ -165,93 +164,156 @@ $\vF^{*}\!\cdot\vn - \vF_h\!\cdot\vn$, which vanishes whenever the
 numerical flux agrees with the interior flux (i.e.\ in the element
 interior by construction).
 
+The solver implements the strong form with over-integrated volume
+quadrature: the weak-form derivative is computed on GL quadrature points
+and then converted to strong form by subtracting the IBP boundary terms,
+ensuring consistency with the correction-form surface integral
+(see Sections~\ref{sec:volume} and~\ref{sec:surface}).
+
 %======================================================================
-\section{Quadrature and Collocation}\label{sec:quadrature}
+\section{Quadrature and Node Sets}\label{sec:quadrature}
 %======================================================================
 
-\subsection{GLL Nodes and Weights}\label{sec:gll}
+\subsection{GLL Solution Nodes}\label{sec:gll}
 
-The one-dimensional GLL quadrature rule of order $P{+}1$ has nodes
-$\{\xi_i\}_{i=0}^{P}$ and positive weights $\{w_i\}_{i=0}^{P}$ on
-$[-1,1]$.  The endpoints $\xi_0 = -1$ and $\xi_P = 1$ are always
+The solution is represented on Gauss--Legendre--Lobatto (GLL) nodes.
+The one-dimensional GLL rule of order $P{+}1$ has nodes
+$\{\xi_i^s\}_{i=0}^{P}$ and positive weights $\{w_i^s\}_{i=0}^{P}$ on
+$[-1,1]$.  The endpoints $\xi_0^s = -1$ and $\xi_P^s = 1$ are always
 included as nodes.  The interior nodes are the roots of the derivative of
 the Legendre polynomial $P'_{P}(\xi)$, computed by Newton iteration.
 The weights are
 \begin{equation}\label{eq:gll_weights}
-  w_i = \frac{2}{P(P{+}1)\,[L_{P}(\xi_i)]^{2}},
+  w_i^s = \frac{2}{P(P{+}1)\,[L_{P}(\xi_i^s)]^{2}},
 \end{equation}
 where $L_P$ is the Legendre polynomial of degree $P$.
 
-\subsection{Lagrange Interpolation and Differentiation Matrix}
+The GLL nodes include the element endpoints, so face traces of the
+solution are directly available without interpolation.  The mass matrix
+is diagonal under GLL quadrature:
+\begin{equation}\label{eq:mass}
+  M_{(ij),(ij)} = w_i^s\,w_j^s\,|J| = w_i^s\,w_j^s\,\frac{\Delta x\,\Delta y}{4}.
+\end{equation}
+
+\subsection{GL Quadrature Nodes (Over-Integration)}\label{sec:gl}
+
+For nonlinear problems such as the Euler equations, evaluating the flux
+integrals on the same GLL nodes used for the solution introduces aliasing
+errors.  To mitigate this, the volume integrals are evaluated using
+\emph{over-integration} on a set of Gauss--Legendre (GL) quadrature
+nodes with
+\begin{equation}
+  N_q = \left\lceil \tfrac{3}{2}(P{+}1) \right\rceil
+\end{equation}
+points per direction.  The GL nodes $\{\xi_p^q\}_{p=0}^{N_q-1}$ are the
+roots of the Legendre polynomial $L_{N_q}(\xi)$, computed by Newton
+iteration, with weights
+\begin{equation}\label{eq:gl_weights}
+  w_p^q = \frac{2}{(1-(\xi_p^q)^2)\,[L'_{N_q}(\xi_p^q)]^2}.
+\end{equation}
+This GL rule integrates polynomials up to degree $2N_q - 1$ exactly,
+providing sufficient accuracy for the nonlinear flux integrals.
+
+\subsection{Lagrange Basis and Transfer Operators}
 
 The Lagrange basis polynomials through the GLL nodes are
 \begin{equation}
   \ell_j(\xi) = \prod_{\substack{m=0\\m\ne j}}^{P}
-  \frac{\xi - \xi_m}{\xi_j - \xi_m}.
+  \frac{\xi - \xi_m^s}{\xi_j^s - \xi_m^s}.
 \end{equation}
-The one-dimensional differentiation matrix $D \in \R^{(P+1)\times(P+1)}$
-is defined by
-\begin{equation}\label{eq:diffmat}
-  D_{ij} = \ell'_j(\xi_i),
-\end{equation}
-so that the derivative of an interpolant $f(\xi)=\sum_j f_j\,\ell_j(\xi)$
-at the nodes is
-\begin{equation}
-  f'(\xi_i) = \sum_{j=0}^{P} D_{ij}\,f_j.
-\end{equation}
-The matrix is constructed using barycentric weights for numerical
-stability.
 
-\subsection{Collocated Volume Quadrature}
+Two transfer operators map data between the GLL solution nodes and the
+GL quadrature nodes:
 
-A key design choice is \emph{collocation}: the quadrature nodes and the
-interpolation nodes coincide (both are GLL points).  Consequently the
-mass matrix is diagonal:
-\begin{equation}\label{eq:mass}
-  M_{(ij),(ij)} = w_i\,w_j\,|J| = w_i\,w_j\,\frac{\Delta x\,\Delta y}{4}.
+\paragraph{Interpolation matrix.}
+$V_q \in \R^{N_q \times (P+1)}$ interpolates from GLL to GL nodes:
+\begin{equation}\label{eq:Vq}
+  (V_q)_{pi} = \ell_i(\xi_p^q), \qquad 0 \le p < N_q,\; 0 \le i \le P.
 \end{equation}
-Upon inverting the mass matrix, the semi-discrete strong-form equation
-at node $(j,i)$ becomes
-\begin{equation}\label{eq:semidiscrete}
-  \frac{\dd\vq_{ji}}{\dd t}
-  = -\frac{2}{\Delta x}\sum_{m=0}^{P} D_{im}\,\vF_{jm}
-    -\frac{2}{\Delta y}\sum_{m=0}^{P} D_{jm}\,\vG_{mi}
-    + \text{(surface correction)},
+
+\paragraph{Differentiation-interpolation matrix.}
+$D_q \in \R^{N_q \times (P+1)}$ simultaneously differentiates and
+interpolates from GLL to GL nodes:
+\begin{equation}\label{eq:Dq}
+  (D_q)_{pi} = \ell'_i(\xi_p^q), \qquad 0 \le p < N_q,\; 0 \le i \le P.
 \end{equation}
-where $\vF_{jm} = \vF(\vq_{jm})$ is the physical flux evaluated at node
-$(j,m)$, and the factors $2/\Delta x$, $2/\Delta y$ arise from the
-chain rule mapping reference derivatives to physical derivatives.
+
+These two operators, combined with the GL weights $w^q$ and GLL weights
+$w^s$, are sufficient to implement the over-integrated volume integral
+via tensor-product operations.
 
 \subsection{Face Quadrature}
 
-Face integrals are evaluated using the same one-dimensional GLL quadrature
-along the face direction.  For example, on a vertical face (normal in the
-$x$-direction), the face quadrature nodes are the $P{+}1$ GLL points in
-the $\eta$-direction with weights $w_j$.
+Face integrals are evaluated using the one-dimensional GLL quadrature
+along the face direction.  Since the GLL nodes include the element
+endpoints, the face traces of the solution are directly available.
+For example, on a vertical face (normal in the $x$-direction), the face
+quadrature nodes are the $P{+}1$ GLL points in the $\eta$-direction
+with weights $w_j^s$.
 
 %======================================================================
 \section{Volume Integral}\label{sec:volume}
 %======================================================================
 
-The volume contribution to the right-hand side for each element is
-computed in two steps.
+The volume contribution to the right-hand side is computed using
+over-integrated GL quadrature in a direction-by-direction (tensor-product)
+fashion.  The approach computes the weak-form derivative on the GL
+quadrature and then converts it to strong form by subtracting the
+integration-by-parts (IBP) boundary terms, ensuring compatibility with
+the correction-form surface integral described in
+Section~\ref{sec:surface}.
 
-\paragraph{Step 1: Flux evaluation.}
-At every interior node $(j,i)$ the Euler fluxes $\vF_{ji}$ and $\vG_{ji}$
-are evaluated from the local conserved state $\vq_{ji}$ using
-\eqref{eq:fluxes}.
+For each element, the procedure is applied independently in the
+$x$- and $y$-directions.  We describe the $x$-direction; the
+$y$-direction is analogous with the roles of $i$/$j$ exchanged.
 
-\paragraph{Step 2: Differentiation.}
-The flux divergence is approximated by applying the one-dimensional
-differentiation matrix $D$ along each coordinate direction (tensor-product
-structure):
-\begin{equation}\label{eq:vol_rhs}
-  \mathrm{RHS}_{ji}^{\mathrm{vol}}
-  = -\frac{2}{\Delta x}\sum_{m=0}^{P} D_{im}\,\vF_{jm}
-    -\frac{2}{\Delta y}\sum_{m=0}^{P} D_{jm}\,\vG_{mi}.
+\paragraph{Step 1: Interpolation to GL points.}
+For each GLL row $j$ (fixing the transverse index), interpolate the
+solution from GLL to GL nodes along $\xi$:
+\begin{equation}
+  u_v^{\mathrm{GL}}(p) = \sum_{i=0}^{P} (V_q)_{pi}\; q_{v,ji}^{e},
+  \qquad 0 \le p < N_q, \quad v = 0,\ldots,3.
 \end{equation}
-This is the pointwise strong-form approximation to $-\nabla\!\cdot\!(\vF,\vG)$
-at each GLL node.
+
+\paragraph{Step 2: Flux evaluation at GL points.}
+At each GL point $p$, evaluate the Euler flux $\vF$ from the
+interpolated state.
+
+\paragraph{Step 3: Weak-to-strong derivative.}
+Compute the over-integrated weak derivative at each GLL node $i$:
+\begin{equation}\label{eq:weak_deriv}
+  s_i = \sum_{p=0}^{N_q-1} w_p^q\,(D_q)_{pi}\,F_v^{\mathrm{GL}}(p).
+\end{equation}
+This is the weak-form derivative, which implicitly includes IBP
+boundary contributions.  To obtain the strong-form derivative
+(compatible with the correction-form surface integral), subtract
+the IBP boundary terms:
+\begin{equation}\label{eq:strong_deriv}
+  s_i \;\leftarrow\; s_i - F_v^{\mathrm{int}}(\xi{=}1)\,\delta_{i,P}
+                         + F_v^{\mathrm{int}}(\xi{=}{-}1)\,\delta_{i,0},
+\end{equation}
+where $F_v^{\mathrm{int}}$ denotes the $x$-flux evaluated from the
+interior polynomial at the element boundaries.  After this subtraction,
+$s_i = -w_i^s \cdot (\text{strong divergence at node } i)$.
+
+\paragraph{Step 4: Accumulate into RHS.}
+Apply the inverse mass matrix (diagonal in GLL) and the Jacobian factor:
+\begin{equation}\label{eq:vol_rhs}
+  \mathrm{RHS}_{ji}^{\mathrm{vol},x}
+  \mathrel{+}= \frac{2}{\Delta x} \cdot \frac{s_i}{w_i^s}.
+\end{equation}
+The sign convention gives $\mathrm{RHS}^{\mathrm{vol}} \approx
+-\nabla\!\cdot\!(\vF,\vG)$ at each GLL node, consistent with the
+conservation law.
+
+\paragraph{Remark.}
+The weak-to-strong conversion in \eqref{eq:strong_deriv} is essential
+when the volume quadrature (GL) differs from the solution nodes (GLL).
+Without it, the IBP boundary contribution from the GL volume integral
+would be inconsistent with the GLL-evaluated interior flux in the
+surface correction, leading to order reduction.  When GL and GLL
+quadratures coincide, the subtraction is exact and the scheme reduces
+to the standard collocated strong-form DG method.
 
 %======================================================================
 \section{Surface Integral and Numerical Flux}\label{sec:surface}
@@ -401,12 +463,12 @@ equation for each degree of freedom is
 \begin{equation}\label{eq:ode}
   \frac{\dd \vq_{ji}^{e}}{\dd t}
   = \underbrace{
-      -\frac{2}{\Delta x}\sum_{m=0}^{P}D_{im}\,\vF_{jm}^{e}
-      -\frac{2}{\Delta y}\sum_{m=0}^{P}D_{jm}\,\vG_{mi}^{e}
-    }_{\text{volume integral}}
+      \mathrm{RHS}_{ji}^{\mathrm{vol},x}
+      + \mathrm{RHS}_{ji}^{\mathrm{vol},y}
+    }_{\text{over-integrated volume (Eq.~\ref{eq:vol_rhs})}}
     +\;\underbrace{
       \mathrm{RHS}_{ji}^{\mathrm{surf}}
-    }_{\text{surface correction}}
+    }_{\text{surface correction (Eq.~\ref{eq:surf_correction})}}
   \;\equiv\; \mathcal{R}(\vq)_{ji}^{e}.
 \end{equation}
 This defines a system of ordinary differential equations (ODEs) that is
@@ -509,16 +571,26 @@ $E = p/(\gamma{-}1) + \tfrac{1}{2}\rho(u^2+v^2)$.
 
 \subsection{Error Measurement}
 
-The $L^2$ error for conserved variable $v$ is computed as
+The $L^2$ error for conserved variable $v$ is computed using GL
+over-integration to avoid aliasing in the error quadrature.  The
+numerical solution is first interpolated from the GLL solution nodes to
+the $N_q \times N_q$ GL quadrature points via the tensor-product
+interpolation operator $V_q$:
+\begin{equation}
+  u^{\mathrm{GL}}(p,q) = \sum_{j=0}^{P}\sum_{i=0}^{P}
+    (V_q)_{pi}\,(V_q)_{qj}\; q_{v,ji}^{e}.
+\end{equation}
+The exact solution is evaluated at the corresponding physical coordinates
+of each GL point.  The $L^2$ error is then
 \begin{equation}
   \|e_v\|_{L^2}
   = \left(
-    \sum_{e}\sum_{j=0}^{P}\sum_{i=0}^{P}
-      \bigl(q_{v,ji}^{e} - q_{v}^{\mathrm{exact}}(x_i^e,y_j^e,T)\bigr)^{2}\,
-      w_i\,w_j\,|J|
+    \sum_{e}\sum_{p=0}^{N_q-1}\sum_{q=0}^{N_q-1}
+      \bigl(u^{\mathrm{GL}}(p,q) - q_{v}^{\mathrm{exact}}(x_p^e,y_q^e,T)\bigr)^{2}\,
+      w_p^q\,w_q^q\,|J|
   \right)^{1/2}\!,
 \end{equation}
-using the GLL quadrature weights for integration.
+using the GL quadrature weights for integration.
 
 \subsection{Expected Convergence}
 
@@ -532,15 +604,18 @@ shows representative results from the solver:
 \hline\hline
 $N_x = N_y$ & $h$ & $\|\rho - \rho_{\mathrm{exact}}\|_{L^2}$ & Rate \\
 \hline
- 4  & 2.500 & $1.46\times 10^{-1}$ & ---  \\
- 8  & 1.250 & $2.89\times 10^{-2}$ & 2.3  \\
-16  & 0.625 & $3.09\times 10^{-3}$ & 3.2  \\
-32  & 0.3125 & $2.53\times 10^{-4}$ & 3.6  \\
+ 8  & 1.250  & $1.66\times 10^{-2}$ & ---  \\
+16  & 0.625  & $1.58\times 10^{-3}$ & 3.4  \\
+32  & 0.3125 & $1.21\times 10^{-4}$ & 3.7  \\
+64  & 0.15625& $8.36\times 10^{-6}$ & 3.9  \\
 \hline\hline
 \end{tabular}
 \end{center}
 
 \noindent The convergence rate approaches the theoretical $\mathcal{O}(h^4)$
 as the mesh is refined and the solution enters the asymptotic regime.
+The over-integrated scheme produces smaller errors compared to the
+collocated (non-over-integrated) scheme at the same resolution, thanks
+to reduced aliasing in the nonlinear flux evaluation.
 
 \end{document}

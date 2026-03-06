@@ -8,11 +8,16 @@ public:
     double xmin, xmax, ymin, ymax;
     double dx, dy;
 
-    int Np1;      // P + 1
+    int Np1;      // P + 1 (number of solution points per direction)
     int Np2;      // (P+1)^2
+    int Nq;       // number of GL quadrature points per direction
     int totalDOF; // Nx * Ny * 4 * Np2
 
-    std::vector<double> nodes, weights, D; // 1D basis data
+    std::vector<double> nodes, weights;    // 1D GLL solution nodes/weights
+    std::vector<double> nodes_q, weights_q; // 1D GL quadrature nodes/weights
+    std::vector<double> Vq;  // interpolation matrix GLL->GL (Nq x Np1)
+    std::vector<double> Dq;  // diff-interpolation matrix GLL->GL (Nq x Np1)
+
     std::vector<double> Q, RHS;
     std::vector<double> Qtmp, k1, k2, k3, k4; // RK4 storage
 

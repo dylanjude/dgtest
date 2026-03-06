@@ -111,83 +111,122 @@ void roeFlux(const double* qL, const double* qR, double nx, double ny, double* f
 }
 
 // ---------------------------------------------------------------------------
-// Tensor-product volume integral (strong form)
+// Over-integrated volume integral (direction-by-direction)
 //
-// The 2D flux divergence decomposes into two independent 1D contractions:
+// Computes the strong-form flux divergence using GL over-integration:
+//   1. For each 1D line of GLL nodes (fixing the transverse index),
+//      interpolate u from GLL to GL, evaluate flux at GL points.
+//   2. Compute the "over-integrated derivative" at each GLL node:
+//      weak_deriv[i] = (1/ws[i]) * sum_p wq[p]*Dq[p][i]*F_GL[p]
+//      This is the weak-form derivative (includes IBP boundary terms).
+//   3. Subtract the IBP boundary contribution to get the strong-form divergence:
+//      strong_deriv[i] = weak_deriv[i] - (F_R*delta_{i,N} - F_L*delta_{i,0})/ws[i]
+//   4. Accumulate: RHS[j][i] -= (2/dx)*strong_deriv (negated for conservation law)
 //
-//   dF/dx at node (j,i) = (2/dx) * sum_m D_{im} F(j,m)    [D applied along xi]
-//   dG/dy at node (j,i) = (2/dy) * sum_m D_{jm} G(m,i)    [D applied along eta]
-//
-// Each is a 1D matrix-times-vector along one index while the other is held
-// fixed — the hallmark of a tensor-product operator.
+// The surface correction -(F*-F_int) is applied separately in surfaceIntegral.
 // ---------------------------------------------------------------------------
 void volumeIntegral(const double* Q, double* RHS,
-                    int Np1, const double* D, const double* /*weights*/,
+                    int Np1, int Nq,
+                    const double* Vq, const double* Dq,
+                    const double* wq, const double* ws,
                     int Nx, int Ny, double dx, double dy) {
-    int Np2 = Np1 * Np1;
-    // Per-element flux buffers: Fx[var][j][i], Gy[var][j][i]
-    std::vector<double> Fx(4 * Np2), Gy(4 * Np2);
-    // Intermediate result buffer for one variable slice
-    std::vector<double> dFdx(Np2), dGdy(Np2);
+
+    std::vector<double> u_gl(4 * Nq);
+    std::vector<double> F_gl(4 * Nq);
+
+    double sx = 2.0 / dx;
+    double sy = 2.0 / dy;
 
     for (int ey = 0; ey < Ny; ++ey) {
         for (int ex = 0; ex < Nx; ++ex) {
 
-            // --- Phase 0: evaluate physical fluxes at each node -----------
+            // --- x-flux: for each GLL eta-row j ---
             for (int j = 0; j < Np1; ++j) {
-                for (int i = 0; i < Np1; ++i) {
-                    double q[4];
-                    for (int v = 0; v < 4; ++v)
-                        q[v] = Q[idx(ex, ey, v, j, i, Nx, Np1)];
-
-                    double fx[4], fy[4];
-                    euler::flux(q, fx, fy);
-
+                // Interpolate all 4 vars along xi: GLL -> GL
+                for (int p = 0; p < Nq; ++p) {
                     for (int v = 0; v < 4; ++v) {
-                        Fx[v * Np2 + j * Np1 + i] = fx[v];
-                        Gy[v * Np2 + j * Np1 + i] = fy[v];
+                        double s = 0.0;
+                        for (int i = 0; i < Np1; ++i)
+                            s += Vq[p * Np1 + i] * Q[idx(ex, ey, v, j, i, Nx, Np1)];
+                        u_gl[v * Nq + p] = s;
+                    }
+                }
+                // Evaluate Fx at GL points
+                for (int p = 0; p < Nq; ++p) {
+                    double qloc[4], fx[4], fy[4];
+                    for (int v = 0; v < 4; ++v) qloc[v] = u_gl[v * Nq + p];
+                    euler::flux(qloc, fx, fy);
+                    for (int v = 0; v < 4; ++v) F_gl[v * Nq + p] = fx[v];
+                }
+
+                // Compute interior face fluxes for boundary subtraction
+                double qL[4], qR[4], fxL[4], fyL[4], fxR[4], fyR[4];
+                for (int v = 0; v < 4; ++v) {
+                    qL[v] = Q[idx(ex, ey, v, j, 0, Nx, Np1)];
+                    qR[v] = Q[idx(ex, ey, v, j, Np1 - 1, Nx, Np1)];
+                }
+                euler::flux(qL, fxL, fyL);
+                euler::flux(qR, fxR, fyR);
+
+                // Over-integrated derivative -> strong form
+                for (int v = 0; v < 4; ++v) {
+                    for (int i = 0; i < Np1; ++i) {
+                        // Weak-form derivative: sum_p wq[p]*Dq[p][i]*F[p]
+                        double s = 0.0;
+                        for (int p = 0; p < Nq; ++p)
+                            s += wq[p] * Dq[p * Np1 + i] * F_gl[v * Nq + p];
+
+                        // Subtract IBP boundary: F_R*delta_{i,N} - F_L*delta_{i,0}
+                        if (i == Np1 - 1) s -= fxR[v];
+                        if (i == 0)       s += fxL[v];
+
+                        // s is now -ws[i]*strong_divergence. So:
+                        // RHS += sx * s / ws[i]  gives  -sx * divergence
+                        RHS[idx(ex, ey, v, j, i, Nx, Np1)] += sx * s / ws[i];
                     }
                 }
             }
 
-            // --- Phase 1 & 2 per variable: two 1D tensor contractions ----
-            double sx = 2.0 / dx;
-            double sy = 2.0 / dy;
-
-            for (int v = 0; v < 4; ++v) {
-                const double* Fv = &Fx[v * Np2]; // Fv[j*Np1 + i]
-                const double* Gv = &Gy[v * Np2]; // Gv[j*Np1 + i]
-
-                // --- Pass 1: contract D along xi (x-derivative) ----------
-                //   dFdx[j][i] = sum_m D[i][m] * Fv[j][m]
-                // For fixed j, this is a 1D mat-vec: dFdx_row = D * Fv_row
-                for (int j = 0; j < Np1; ++j) {
-                    const double* Frow = &Fv[j * Np1];
-                    for (int i = 0; i < Np1; ++i) {
+            // --- y-flux: for each GLL xi-column i ---
+            for (int i = 0; i < Np1; ++i) {
+                // Interpolate all 4 vars along eta: GLL -> GL
+                for (int q = 0; q < Nq; ++q) {
+                    for (int v = 0; v < 4; ++v) {
                         double s = 0.0;
-                        for (int m = 0; m < Np1; ++m)
-                            s += D[i * Np1 + m] * Frow[m];
-                        dFdx[j * Np1 + i] = s;
+                        for (int j = 0; j < Np1; ++j)
+                            s += Vq[q * Np1 + j] * Q[idx(ex, ey, v, j, i, Nx, Np1)];
+                        u_gl[v * Nq + q] = s;
                     }
                 }
+                // Evaluate Fy at GL points
+                for (int q = 0; q < Nq; ++q) {
+                    double qloc[4], fx[4], fy[4];
+                    for (int v = 0; v < 4; ++v) qloc[v] = u_gl[v * Nq + q];
+                    euler::flux(qloc, fx, fy);
+                    for (int v = 0; v < 4; ++v) F_gl[v * Nq + q] = fy[v];
+                }
 
-                // --- Pass 2: contract D along eta (y-derivative) ---------
-                //   dGdy[j][i] = sum_m D[j][m] * Gv[m][i]
-                // For fixed i, this is a 1D mat-vec: dGdy_col = D * Gv_col
-                for (int i = 0; i < Np1; ++i) {
+                // Compute interior face fluxes for boundary subtraction
+                double qB[4], qT[4], fxB[4], fyB[4], fxT[4], fyT[4];
+                for (int v = 0; v < 4; ++v) {
+                    qB[v] = Q[idx(ex, ey, v, 0, i, Nx, Np1)];
+                    qT[v] = Q[idx(ex, ey, v, Np1 - 1, i, Nx, Np1)];
+                }
+                euler::flux(qB, fxB, fyB);
+                euler::flux(qT, fxT, fyT);
+
+                // Over-integrated derivative -> strong form
+                for (int v = 0; v < 4; ++v) {
                     for (int j = 0; j < Np1; ++j) {
                         double s = 0.0;
-                        for (int m = 0; m < Np1; ++m)
-                            s += D[j * Np1 + m] * Gv[m * Np1 + i];
-                        dGdy[j * Np1 + i] = s;
-                    }
-                }
+                        for (int q = 0; q < Nq; ++q)
+                            s += wq[q] * Dq[q * Np1 + j] * F_gl[v * Nq + q];
 
-                // --- Accumulate into RHS ---------------------------------
-                for (int n = 0; n < Np2; ++n) {
-                    int j = n / Np1, i = n % Np1;
-                    RHS[idx(ex, ey, v, j, i, Nx, Np1)] -=
-                        sx * dFdx[n] + sy * dGdy[n];
+                        if (j == Np1 - 1) s -= fyT[v];
+                        if (j == 0)       s += fyB[v];
+
+                        RHS[idx(ex, ey, v, j, i, Nx, Np1)] += sy * s / ws[j];
+                    }
                 }
             }
         }
@@ -195,51 +234,44 @@ void volumeIntegral(const double* Q, double* RHS,
 }
 
 // ---------------------------------------------------------------------------
-// Tensor-product surface integral
+// Surface integral (correction form, compatible with over-integrated volume)
 //
-// Each element face is a 1D line of (P+1) GLL nodes.  The numerical flux
-// (Roe) is evaluated independently at each 1D face node, and the strong-form
-// correction  -(F*·n - F_int·n) / (w_perp * Delta_perp/2)  is applied only
-// to the boundary DOF in the normal direction.
-//
-// Vertical faces (x-normal): loop over 1D GLL nodes in eta (j = 0..P)
-// Horizontal faces (y-normal): loop over 1D GLL nodes in xi  (i = 0..P)
+// Uses the strong-form correction: -(F*·n - F_int·n) / (ws_perp * h/2)
+// applied only at boundary DOFs. This ensures consistency between the volume
+// integral's implicit boundary contribution and the surface correction,
+// regardless of the volume quadrature rule.
 // ---------------------------------------------------------------------------
 void surfaceIntegral(const double* Q, double* RHS,
-                     int Np1, const double* weights,
+                     int Np1, const double* ws,
                      int Nx, int Ny, double dx, double dy) {
 
     // --- Vertical faces (normal in x-direction) --------------------------
-    // Each face is a 1D line of Np1 nodes in the eta direction.
     for (int ey = 0; ey < Ny; ++ey) {
         for (int iface = 0; iface < Nx; ++iface) {
-            int ex_L = (iface - 1 + Nx) % Nx; // periodic left neighbor
-            int ex_R = iface;                  // right element
+            int ex_L = (iface - 1 + Nx) % Nx;
+            int ex_R = iface;
 
-            // 1D loop over face nodes (eta direction)
             for (int j = 0; j < Np1; ++j) {
-                // Extract left/right states at this 1D face node
                 double qL[4], qR[4];
                 for (int v = 0; v < 4; ++v) {
                     qL[v] = Q[idx(ex_L, ey, v, j, Np1 - 1, Nx, Np1)];
                     qR[v] = Q[idx(ex_R, ey, v, j, 0, Nx, Np1)];
                 }
 
-                // 1D Roe solve at this face node
                 double nflux[4];
                 roeFlux(qL, qR, 1.0, 0.0, nflux);
 
-                // Left element, right boundary (i = Np1-1), outward normal (+1,0)
+                // Left element, right face (i=Np1-1), outward normal (+1,0)
                 double fx_int[4], fy_int[4];
                 euler::flux(qL, fx_int, fy_int);
-                double corr_R = 2.0 / (weights[Np1 - 1] * dx);
+                double corr_R = 2.0 / (ws[Np1 - 1] * dx);
                 for (int v = 0; v < 4; ++v)
                     RHS[idx(ex_L, ey, v, j, Np1 - 1, Nx, Np1)] -=
                         corr_R * (nflux[v] - fx_int[v]);
 
-                // Right element, left boundary (i = 0), outward normal (-1,0)
+                // Right element, left face (i=0), outward normal (-1,0)
                 euler::flux(qR, fx_int, fy_int);
-                double corr_L = 2.0 / (weights[0] * dx);
+                double corr_L = 2.0 / (ws[0] * dx);
                 for (int v = 0; v < 4; ++v)
                     RHS[idx(ex_R, ey, v, j, 0, Nx, Np1)] -=
                         corr_L * (-nflux[v] - (-fx_int[v]));
@@ -248,36 +280,32 @@ void surfaceIntegral(const double* Q, double* RHS,
     }
 
     // --- Horizontal faces (normal in y-direction) ------------------------
-    // Each face is a 1D line of Np1 nodes in the xi direction.
     for (int ex = 0; ex < Nx; ++ex) {
         for (int jface = 0; jface < Ny; ++jface) {
-            int ey_B = (jface - 1 + Ny) % Ny; // periodic bottom neighbor
-            int ey_T = jface;                  // top element
+            int ey_B = (jface - 1 + Ny) % Ny;
+            int ey_T = jface;
 
-            // 1D loop over face nodes (xi direction)
             for (int i = 0; i < Np1; ++i) {
-                // Extract bottom/top states at this 1D face node
                 double qB[4], qT[4];
                 for (int v = 0; v < 4; ++v) {
                     qB[v] = Q[idx(ex, ey_B, v, Np1 - 1, i, Nx, Np1)];
                     qT[v] = Q[idx(ex, ey_T, v, 0, i, Nx, Np1)];
                 }
 
-                // 1D Roe solve at this face node
                 double nflux[4];
                 roeFlux(qB, qT, 0.0, 1.0, nflux);
 
-                // Bottom element, top boundary (j = Np1-1), outward normal (0,+1)
+                // Bottom element, top face (j=Np1-1), outward normal (0,+1)
                 double fx_int[4], fy_int[4];
                 euler::flux(qB, fx_int, fy_int);
-                double corr_T = 2.0 / (weights[Np1 - 1] * dy);
+                double corr_T = 2.0 / (ws[Np1 - 1] * dy);
                 for (int v = 0; v < 4; ++v)
                     RHS[idx(ex, ey_B, v, Np1 - 1, i, Nx, Np1)] -=
                         corr_T * (nflux[v] - fy_int[v]);
 
-                // Top element, bottom boundary (j = 0), outward normal (0,-1)
+                // Top element, bottom face (j=0), outward normal (0,-1)
                 euler::flux(qT, fx_int, fy_int);
-                double corr_B = 2.0 / (weights[0] * dy);
+                double corr_B = 2.0 / (ws[0] * dy);
                 for (int v = 0; v < 4; ++v)
                     RHS[idx(ex, ey_T, v, 0, i, Nx, Np1)] -=
                         corr_B * (-nflux[v] - (-fy_int[v]));

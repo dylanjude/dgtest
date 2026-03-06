@@ -17,8 +17,16 @@ DGSolver::DGSolver(int Nx_, int Ny_, int P_,
 
     totalDOF = Nx * Ny * 4 * Np2;
 
+    // GLL solution nodes and weights
     basis::gllNodesWeights(Np1, nodes, weights);
-    basis::lagrangeDiffMatrix(Np1, nodes.data(), D);
+
+    // GL quadrature nodes and weights (over-integration)
+    Nq = (int)std::ceil(3.0 * Np1 / 2.0);
+    basis::glNodesWeights(Nq, nodes_q, weights_q);
+
+    // Build interpolation and differentiation matrices GLL -> GL
+    basis::interpMatrix(Np1, nodes.data(), Nq, nodes_q.data(), Vq);
+    basis::diffInterpMatrix(Np1, nodes.data(), Nq, nodes_q.data(), Dq);
 
     Q.resize(totalDOF, 0.0);
     RHS.resize(totalDOF, 0.0);
@@ -63,8 +71,11 @@ void DGSolver::setInitialCondition(StateFunc func) {
 
 void DGSolver::computeRHS() {
     std::fill(RHS.begin(), RHS.end(), 0.0);
-    volumeIntegral(Q.data(), RHS.data(), Np1, D.data(), weights.data(), Nx, Ny, dx, dy);
-    surfaceIntegral(Q.data(), RHS.data(), Np1, weights.data(), Nx, Ny, dx, dy);
+    volumeIntegral(Q.data(), RHS.data(), Np1, Nq,
+                   Vq.data(), Dq.data(), weights_q.data(), weights.data(),
+                   Nx, Ny, dx, dy);
+    surfaceIntegral(Q.data(), RHS.data(), Np1, weights.data(),
+                    Nx, Ny, dx, dy);
 }
 
 void DGSolver::timeStep(double dt) {
@@ -144,23 +155,38 @@ void DGSolver::run(double T, double CFL) {
 
 double DGSolver::computeL2Error(StateFunc exact, int var) const {
     double err2 = 0.0;
-    double vol = 0.0;
 
     for (int ey = 0; ey < Ny; ++ey) {
         for (int ex = 0; ex < Nx; ++ex) {
-            for (int j = 0; j < Np1; ++j) {
-                for (int i = 0; i < Np1; ++i) {
-                    double x = physX(ex, i);
-                    double y = physY(ey, j);
+            // Interpolate solution to GL quadrature points via tensor product
+            // Step 1: temp[p][j] = sum_i Vq[p][i] * u[j][i]  (interpolate in xi)
+            std::vector<double> temp(Nq * Np1);
+            for (int p = 0; p < Nq; ++p) {
+                for (int j = 0; j < Np1; ++j) {
+                    double s = 0.0;
+                    for (int i = 0; i < Np1; ++i)
+                        s += Vq[p * Np1 + i] * Q[idx(ex, ey, var, j, i)];
+                    temp[p * Np1 + j] = s;
+                }
+            }
+            // Step 2: u_gl[p][q] = sum_j Vq[q][j] * temp[p][j]  (interpolate in eta)
+            for (int p = 0; p < Nq; ++p) {
+                for (int q = 0; q < Nq; ++q) {
+                    double u_gl = 0.0;
+                    for (int j = 0; j < Np1; ++j)
+                        u_gl += Vq[q * Np1 + j] * temp[p * Np1 + j];
+
+                    double x0 = xmin + ex * dx;
+                    double y0 = ymin + ey * dy;
+                    double x = x0 + 0.5 * dx * (1.0 + nodes_q[p]);
+                    double y = y0 + 0.5 * dy * (1.0 + nodes_q[q]);
+
                     double q_exact[4];
                     exact(x, y, q_exact);
+                    double diff = u_gl - q_exact[var];
 
-                    double q_num = Q[idx(ex, ey, var, j, i)];
-                    double diff = q_num - q_exact[var];
-
-                    double w = weights[i] * weights[j] * (dx * dy / 4.0);
+                    double w = weights_q[p] * weights_q[q] * (dx * dy / 4.0);
                     err2 += diff * diff * w;
-                    vol += w;
                 }
             }
         }

@@ -120,4 +120,98 @@ inline void lagrangeDiffMatrix(int N, const double* x, std::vector<double>& D) {
     }
 }
 
+// Compute Gauss-Legendre nodes and weights on [-1,1]
+// N = number of quadrature points
+inline void glNodesWeights(int N, std::vector<double>& x, std::vector<double>& w) {
+    x.resize(N);
+    w.resize(N);
+
+    if (N == 1) {
+        x[0] = 0.0;
+        w[0] = 2.0;
+        return;
+    }
+
+    // Evaluate Legendre polynomial and derivative using recurrence
+    auto legendreP = [](int n, double xi, double& Pn, double& Pn_deriv) {
+        double P0 = 1.0, P1 = xi;
+        if (n == 0) { Pn = P0; Pn_deriv = 0.0; return; }
+        if (n == 1) { Pn = P1; Pn_deriv = 1.0; return; }
+        double Pk_1 = P0, Pk = P1;
+        for (int k = 2; k <= n; ++k) {
+            double Pk1 = ((2 * k - 1) * xi * Pk - (k - 1) * Pk_1) / k;
+            Pk_1 = Pk;
+            Pk = Pk1;
+        }
+        Pn = Pk;
+        Pn_deriv = n * (Pk_1 - xi * Pk) / (1.0 - xi * xi);
+    };
+
+    // Initial guesses from Chebyshev nodes, then Newton iteration on P_N
+    for (int i = 0; i < N; ++i) {
+        double xi = -std::cos(M_PI * (2.0 * i + 1.0) / (2.0 * N));
+
+        for (int iter = 0; iter < 100; ++iter) {
+            double Pn, Pn_d;
+            legendreP(N, xi, Pn, Pn_d);
+            double delta = -Pn / Pn_d;
+            xi += delta;
+            if (std::abs(delta) < 1e-15) break;
+        }
+        x[i] = xi;
+    }
+
+    std::sort(x.begin(), x.end());
+
+    // Weights: w_i = 2 / ((1 - x_i^2) * [P'_N(x_i)]^2)
+    for (int i = 0; i < N; ++i) {
+        double Pn, Pn_d;
+        legendreP(N, x[i], Pn, Pn_d);
+        w[i] = 2.0 / ((1.0 - x[i] * x[i]) * Pn_d * Pn_d);
+    }
+}
+
+// Derivative of j-th Lagrange basis polynomial at point xi
+// given N nodes in x[]
+inline double lagrangeBasisDeriv(int j, double xi, int N, const double* x) {
+    double result = 0.0;
+    for (int m = 0; m < N; ++m) {
+        if (m == j) continue;
+        double term = 1.0 / (x[j] - x[m]);
+        for (int k = 0; k < N; ++k) {
+            if (k != j && k != m) {
+                term *= (xi - x[k]) / (x[j] - x[k]);
+            }
+        }
+        result += term;
+    }
+    return result;
+}
+
+// Build interpolation matrix V[q*N_from + i] = l_i^{from}(x_to[q])
+// V is (N_to x N_from), row-major
+inline void interpMatrix(int N_from, const double* x_from,
+                         int N_to, const double* x_to,
+                         std::vector<double>& V) {
+    V.resize(N_to * N_from);
+    for (int q = 0; q < N_to; ++q) {
+        for (int i = 0; i < N_from; ++i) {
+            V[q * N_from + i] = lagrangeBasis(i, x_to[q], N_from, x_from);
+        }
+    }
+}
+
+// Build differentiation-interpolation matrix D[q*N_from + i] = l'_i^{from}(x_to[q])
+// D is (N_to x N_from), row-major
+inline void diffInterpMatrix(int N_from, const double* x_from,
+                             int N_to, const double* x_to,
+                             std::vector<double>& D) {
+    D.resize(N_to * N_from);
+    for (int q = 0; q < N_to; ++q) {
+        for (int i = 0; i < N_from; ++i) {
+            D[q * N_from + i] = lagrangeBasisDeriv(i, x_to[q], N_from, x_from);
+        }
+    }
+}
+
 } // namespace basis

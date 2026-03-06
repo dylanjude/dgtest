@@ -1,4 +1,4 @@
-This is pdfTeX, Version 3.141592653-2.6-1.40.28 (TeX Live 2025) (preloaded format=pdflatex 2026.2.16)  16 FEB 2026 20:47
+This is pdfTeX, Version 3.141592653-2.6-1.40.28 (TeX Live 2025) (preloaded format=pdflatex 2026.2.16)  4 MAR 2026 08:11
 entering extended mode
  restricted \write18 enabled.
  %&-line parsing enabled.
@@ -349,32 +349,22 @@ File: umsb.fd 2013/01/14 v3.01 AMS symbols B
  [1
 
 {/home/dylan/local/texlive/2024/texmf-var/fonts/map/pdftex/updmap/pdftex.map}] 
-[2] [3]
-Overfull \hbox (7.52487pt too wide) in paragraph at lines 245--248
- []\OT1/cmr/bx/n/10.95 Step 2: Dif-fer-en-ti-a-tion.[] \OT1/cmr/m/n/10.95 The f
-lux di-ver-gence is ap-prox-i-mated by ap-ply-ing the one-dimensional
- []
-
-[4] [5] [6] [7] [8] (./dg2d.aux)
+[2] [3] [4] [5] [6] [7] [8] [9] (./dg2d.aux)
  ***********
 LaTeX2e <2025-11-01>
 L3 programming layer <2026-01-19>
  ***********
-
-
-LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.
-
 Package rerunfilecheck Info: File `dg2d.out' has not changed.
-(rerunfilecheck)             Checksum: 52BB7230C2789D259399924D4C613203;4461.
+(rerunfilecheck)             Checksum: 54183CE0BF4C03EB90C0BA5C9E39C5B1;4435.
  ) 
 Here is how much of TeX's memory you used:
- 9556 strings out of 469471
- 144162 string characters out of 5467669
- 570499 words of memory out of 5000000
- 38045 multiletter control sequences out of 15000+600000
+ 9571 strings out of 469471
+ 144318 string characters out of 5467669
+ 571714 words of memory out of 5000000
+ 38049 multiletter control sequences out of 15000+600000
  639195 words of font info for 81 fonts, out of 8000000 for 9000
  36 hyphenation exceptions out of 8191
- 75i,11n,79p,358b,463s stack positions out of 10000i,1000n,20000p,200000b,200000s
+ 75i,11n,79p,320b,465s stack positions out of 10000i,1000n,20000p,200000b,200000s
  </home/dylan/.texlive2025/texmf-var/fonts/pk/ljfour/jknappen/ec/tcrm1095.600
 pk></home/dylan/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cm
 bx10.pfb></home/dylan/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts
@@ -394,10 +384,10 @@ al/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr8.pfb></home/dylan
 /home/dylan/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmti10
 .pfb></home/dylan/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/sym
 bols/msbm10.pfb>
-Output written on dg2d.pdf (8 pages, 236456 bytes).
+Output written on dg2d.pdf (9 pages, 243921 bytes).
 PDF statistics:
- 319 PDF objects out of 1000 (max. 8388607)
- 273 compressed objects within 3 object streams
- 80 named destinations out of 1000 (max. 500000)
+ 346 PDF objects out of 1000 (max. 8388607)
+ 293 compressed objects within 3 object streams
+ 91 named destinations out of 1000 (max. 500000)
  193 words of extra memory for PDF output out of 10000 (max. 10000000)
 

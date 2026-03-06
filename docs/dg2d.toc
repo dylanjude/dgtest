@@ -3,30 +3,35 @@
 \contentsline {section}{\numberline {3}Discontinuous Galerkin Finite-Element Method}{3}{section.3}%
 \contentsline {subsection}{\numberline {3.1}Approximation Space}{3}{subsection.3.1}%
 \contentsline {subsection}{\numberline {3.2}Weak and Strong Formulations}{3}{subsection.3.2}%
-\contentsline {section}{\numberline {4}Quadrature and Collocation}{3}{section.4}%
-\contentsline {subsection}{\numberline {4.1}GLL Nodes and Weights}{3}{subsection.4.1}%
-\contentsline {subsection}{\numberline {4.2}Lagrange Interpolation and Differentiation Matrix}{4}{subsection.4.2}%
-\contentsline {subsection}{\numberline {4.3}Collocated Volume Quadrature}{4}{subsection.4.3}%
+\contentsline {section}{\numberline {4}Quadrature and Node Sets}{3}{section.4}%
+\contentsline {subsection}{\numberline {4.1}GLL Solution Nodes}{3}{subsection.4.1}%
+\contentsline {subsection}{\numberline {4.2}GL Quadrature Nodes (Over-Integration)}{4}{subsection.4.2}%
+\contentsline {subsection}{\numberline {4.3}Lagrange Basis and Transfer Operators}{4}{subsection.4.3}%
+\contentsline {paragraph}{Interpolation matrix.}{4}{section*.2}%
+\contentsline {paragraph}{Differentiation-interpolation matrix.}{4}{section*.3}%
 \contentsline {subsection}{\numberline {4.4}Face Quadrature}{4}{subsection.4.4}%
-\contentsline {section}{\numberline {5}Volume Integral}{4}{section.5}%
-\contentsline {paragraph}{Step 1: Flux evaluation.}{4}{section*.2}%
-\contentsline {paragraph}{Step 2: Differentiation.}{4}{section*.3}%
+\contentsline {section}{\numberline {5}Volume Integral}{5}{section.5}%
+\contentsline {paragraph}{Step 1: Interpolation to GL points.}{5}{section*.4}%
+\contentsline {paragraph}{Step 2: Flux evaluation at GL points.}{5}{section*.5}%
+\contentsline {paragraph}{Step 3: Weak-to-strong derivative.}{5}{section*.6}%
+\contentsline {paragraph}{Step 4: Accumulate into RHS.}{5}{section*.7}%
+\contentsline {paragraph}{Remark.}{5}{section*.8}%
 \contentsline {section}{\numberline {6}Surface Integral and Numerical Flux}{5}{section.6}%
 \contentsline {subsection}{\numberline {6.1}Surface Correction}{5}{subsection.6.1}%
-\contentsline {subsection}{\numberline {6.2}Roe Approximate Riemann Solver}{5}{subsection.6.2}%
-\contentsline {paragraph}{Roe-averaged state.}{5}{section*.4}%
-\contentsline {paragraph}{Eigenvalues.}{5}{section*.5}%
-\contentsline {paragraph}{Entropy fix.}{5}{section*.6}%
-\contentsline {paragraph}{Wave strengths.}{6}{section*.7}%
-\contentsline {paragraph}{Right eigenvectors.}{6}{section*.8}%
-\contentsline {paragraph}{Numerical flux.}{6}{section*.9}%
-\contentsline {section}{\numberline {7}Periodic Boundary Conditions}{6}{section.7}%
-\contentsline {section}{\numberline {8}Semi-Discrete System}{6}{section.8}%
+\contentsline {subsection}{\numberline {6.2}Roe Approximate Riemann Solver}{6}{subsection.6.2}%
+\contentsline {paragraph}{Roe-averaged state.}{6}{section*.9}%
+\contentsline {paragraph}{Eigenvalues.}{6}{section*.10}%
+\contentsline {paragraph}{Entropy fix.}{6}{section*.11}%
+\contentsline {paragraph}{Wave strengths.}{6}{section*.12}%
+\contentsline {paragraph}{Right eigenvectors.}{7}{section*.13}%
+\contentsline {paragraph}{Numerical flux.}{7}{section*.14}%
+\contentsline {section}{\numberline {7}Periodic Boundary Conditions}{7}{section.7}%
+\contentsline {section}{\numberline {8}Semi-Discrete System}{7}{section.8}%
 \contentsline {section}{\numberline {9}Time Integration}{7}{section.9}%
 \contentsline {subsection}{\numberline {9.1}Classical Fourth-Order Runge--Kutta (RK4)}{7}{subsection.9.1}%
-\contentsline {subsection}{\numberline {9.2}CFL Condition and Adaptive Time Stepping}{7}{subsection.9.2}%
-\contentsline {section}{\numberline {10}Data Layout}{7}{section.10}%
-\contentsline {section}{\numberline {11}Verification: Isentropic Vortex}{7}{section.11}%
-\contentsline {subsection}{\numberline {11.1}Exact Solution}{7}{subsection.11.1}%
-\contentsline {subsection}{\numberline {11.2}Error Measurement}{8}{subsection.11.2}%
-\contentsline {subsection}{\numberline {11.3}Expected Convergence}{8}{subsection.11.3}%
+\contentsline {subsection}{\numberline {9.2}CFL Condition and Adaptive Time Stepping}{8}{subsection.9.2}%
+\contentsline {section}{\numberline {10}Data Layout}{8}{section.10}%
+\contentsline {section}{\numberline {11}Verification: Isentropic Vortex}{8}{section.11}%
+\contentsline {subsection}{\numberline {11.1}Exact Solution}{8}{subsection.11.1}%
+\contentsline {subsection}{\numberline {11.2}Error Measurement}{9}{subsection.11.2}%
+\contentsline {subsection}{\numberline {11.3}Expected Convergence}{9}{subsection.11.3}%
