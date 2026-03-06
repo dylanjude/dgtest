@@ -4,11 +4,11 @@
 #include <algorithm>
 #include <vector>
 
-// Index into solution array: Q[elem][var][j][i]
-// elem = ey*Nx + ex, var=0..3, j=0..Np1-1, i=0..Np1-1
-static inline int idx(int ex, int ey, int var, int j, int i, int Nx, int Np1) {
+// Index into modal coefficient array: Q[elem][var][l][k]
+// elem = ey*Nx + ex, var=0..3, l=0..Np1-1 (eta mode), k=0..Np1-1 (xi mode)
+static inline int idx(int ex, int ey, int var, int l, int k, int Nx, int Np1) {
     int elem = ey * Nx + ex;
-    return elem * 4 * Np1 * Np1 + var * Np1 * Np1 + j * Np1 + i;
+    return elem * 4 * Np1 * Np1 + var * Np1 * Np1 + l * Np1 + k;
 }
 
 void roeFlux(const double* qL, const double* qR, double nx, double ny, double* flux) {
@@ -62,11 +62,11 @@ void roeFlux(const double* qL, const double* qR, double nx, double ny, double* f
     double dVn  = VnR - VnL;
 
     // Wave strengths
-    double rho_hat = sqrtRhoL * sqrtRhoR; // geometric mean
+    double rho_hat = sqrtRhoL * sqrtRhoR;
     double w1 = (dp - rho_hat * a_hat * dVn) / (2.0 * a_hat * a_hat);
     double w4 = (dp + rho_hat * a_hat * dVn) / (2.0 * a_hat * a_hat);
     double w2 = drho - dp / (a_hat * a_hat);
-    double dVt = du * (-ny) + dv * nx; // tangential velocity jump
+    double dVt = du * (-ny) + dv * nx;
     double w3 = rho_hat * dVt;
 
     // Physical fluxes
@@ -111,121 +111,124 @@ void roeFlux(const double* qL, const double* qR, double nx, double ny, double* f
 }
 
 // ---------------------------------------------------------------------------
-// Over-integrated volume integral (direction-by-direction)
+// Modal weak-form volume integral
 //
-// Computes the strong-form flux divergence using GL over-integration:
-//   1. For each 1D line of GLL nodes (fixing the transverse index),
-//      interpolate u from GLL to GL, evaluate flux at GL points.
-//   2. Compute the "over-integrated derivative" at each GLL node:
-//      weak_deriv[i] = (1/ws[i]) * sum_p wq[p]*Dq[p][i]*F_GL[p]
-//      This is the weak-form derivative (includes IBP boundary terms).
-//   3. Subtract the IBP boundary contribution to get the strong-form divergence:
-//      strong_deriv[i] = weak_deriv[i] - (F_R*delta_{i,N} - F_L*delta_{i,0})/ws[i]
-//   4. Accumulate: RHS[j][i] -= (2/dx)*strong_deriv (negated for conservation law)
+// For each element, computes:
+//   RHS[k][l] += (2/dx) * sum_{p,q} w_p w_q dPhi[p][k] Phi[q][l] F(u(xi_p, eta_q))
+//              + (2/dy) * sum_{p,q} w_p w_q Phi[p][k] dPhi[q][l] G(u(xi_p, eta_q))
 //
-// The surface correction -(F*-F_int) is applied separately in surfaceIntegral.
+// Steps:
+//   1. Forward transform modal -> physical at Nq x Nq GL points
+//   2. Evaluate Euler fluxes F, G at all GL points
+//   3. Backward transform (project) F with xi-derivative for x-flux
+//   4. Backward transform (project) G with eta-derivative for y-flux
 // ---------------------------------------------------------------------------
 void volumeIntegral(const double* Q, double* RHS,
                     int Np1, int Nq,
-                    const double* Vq, const double* Dq,
-                    const double* wq, const double* ws,
+                    const double* Phi, const double* dPhi,
+                    const double* wq,
                     int Nx, int Ny, double dx, double dy) {
 
-    std::vector<double> u_gl(4 * Nq);
-    std::vector<double> F_gl(4 * Nq);
-
+    int Np2 = Np1 * Np1;
     double sx = 2.0 / dx;
     double sy = 2.0 / dy;
 
+    std::vector<double> temp(Nq * Np1);
+    std::vector<double> uph(4 * Nq * Nq);
+    std::vector<double> Fx(4 * Nq * Nq);
+    std::vector<double> Gy(4 * Nq * Nq);
+    std::vector<double> A(Nq * Np1);
+
     for (int ey = 0; ey < Ny; ++ey) {
         for (int ex = 0; ex < Nx; ++ex) {
+            int elem = ey * Nx + ex;
+            const double* Qe = Q + elem * 4 * Np2;
+            double* Re = RHS + elem * 4 * Np2;
 
-            // --- x-flux: for each GLL eta-row j ---
-            for (int j = 0; j < Np1; ++j) {
-                // Interpolate all 4 vars along xi: GLL -> GL
-                for (int p = 0; p < Nq; ++p) {
-                    for (int v = 0; v < 4; ++v) {
+            // --- Forward transform: modal -> physical at Nq x Nq ---
+            for (int v = 0; v < 4; ++v) {
+                // Step 1: contract eta modes
+                // temp[q][k] = sum_l Phi[q][l] * Qe[v][l][k]
+                for (int q = 0; q < Nq; ++q) {
+                    for (int k = 0; k < Np1; ++k) {
                         double s = 0.0;
-                        for (int i = 0; i < Np1; ++i)
-                            s += Vq[p * Np1 + i] * Q[idx(ex, ey, v, j, i, Nx, Np1)];
-                        u_gl[v * Nq + p] = s;
+                        for (int l = 0; l < Np1; ++l)
+                            s += Phi[q * Np1 + l] * Qe[v * Np2 + l * Np1 + k];
+                        temp[q * Np1 + k] = s;
                     }
                 }
-                // Evaluate Fx at GL points
-                for (int p = 0; p < Nq; ++p) {
-                    double qloc[4], fx[4], fy[4];
-                    for (int v = 0; v < 4; ++v) qloc[v] = u_gl[v * Nq + p];
-                    euler::flux(qloc, fx, fy);
-                    for (int v = 0; v < 4; ++v) F_gl[v * Nq + p] = fx[v];
-                }
-
-                // Compute interior face fluxes for boundary subtraction
-                double qL[4], qR[4], fxL[4], fyL[4], fxR[4], fyR[4];
-                for (int v = 0; v < 4; ++v) {
-                    qL[v] = Q[idx(ex, ey, v, j, 0, Nx, Np1)];
-                    qR[v] = Q[idx(ex, ey, v, j, Np1 - 1, Nx, Np1)];
-                }
-                euler::flux(qL, fxL, fyL);
-                euler::flux(qR, fxR, fyR);
-
-                // Over-integrated derivative -> strong form
-                for (int v = 0; v < 4; ++v) {
-                    for (int i = 0; i < Np1; ++i) {
-                        // Weak-form derivative: sum_p wq[p]*Dq[p][i]*F[p]
+                // Step 2: contract xi modes
+                // uph[v][q][p] = sum_k Phi[p][k] * temp[q][k]
+                for (int q = 0; q < Nq; ++q) {
+                    for (int p = 0; p < Nq; ++p) {
                         double s = 0.0;
-                        for (int p = 0; p < Nq; ++p)
-                            s += wq[p] * Dq[p * Np1 + i] * F_gl[v * Nq + p];
-
-                        // Subtract IBP boundary: F_R*delta_{i,N} - F_L*delta_{i,0}
-                        if (i == Np1 - 1) s -= fxR[v];
-                        if (i == 0)       s += fxL[v];
-
-                        // s is now -ws[i]*strong_divergence. So:
-                        // RHS += sx * s / ws[i]  gives  -sx * divergence
-                        RHS[idx(ex, ey, v, j, i, Nx, Np1)] += sx * s / ws[i];
+                        for (int k = 0; k < Np1; ++k)
+                            s += Phi[p * Np1 + k] * temp[q * Np1 + k];
+                        uph[v * Nq * Nq + q * Nq + p] = s;
                     }
                 }
             }
 
-            // --- y-flux: for each GLL xi-column i ---
-            for (int i = 0; i < Np1; ++i) {
-                // Interpolate all 4 vars along eta: GLL -> GL
-                for (int q = 0; q < Nq; ++q) {
+            // --- Evaluate F and G at all Nq x Nq GL points ---
+            for (int q = 0; q < Nq; ++q) {
+                for (int p = 0; p < Nq; ++p) {
+                    double qloc[4], fx[4], fy[4];
+                    for (int v = 0; v < 4; ++v)
+                        qloc[v] = uph[v * Nq * Nq + q * Nq + p];
+                    euler::flux(qloc, fx, fy);
                     for (int v = 0; v < 4; ++v) {
-                        double s = 0.0;
-                        for (int j = 0; j < Np1; ++j)
-                            s += Vq[q * Np1 + j] * Q[idx(ex, ey, v, j, i, Nx, Np1)];
-                        u_gl[v * Nq + q] = s;
+                        Fx[v * Nq * Nq + q * Nq + p] = fx[v];
+                        Gy[v * Nq * Nq + q * Nq + p] = fy[v];
                     }
                 }
-                // Evaluate Fy at GL points
-                for (int q = 0; q < Nq; ++q) {
-                    double qloc[4], fx[4], fy[4];
-                    for (int v = 0; v < 4; ++v) qloc[v] = u_gl[v * Nq + q];
-                    euler::flux(qloc, fx, fy);
-                    for (int v = 0; v < 4; ++v) F_gl[v * Nq + q] = fy[v];
-                }
+            }
 
-                // Compute interior face fluxes for boundary subtraction
-                double qB[4], qT[4], fxB[4], fyB[4], fxT[4], fyT[4];
-                for (int v = 0; v < 4; ++v) {
-                    qB[v] = Q[idx(ex, ey, v, 0, i, Nx, Np1)];
-                    qT[v] = Q[idx(ex, ey, v, Np1 - 1, i, Nx, Np1)];
-                }
-                euler::flux(qB, fxB, fyB);
-                euler::flux(qT, fxT, fyT);
-
-                // Over-integrated derivative -> strong form
-                for (int v = 0; v < 4; ++v) {
-                    for (int j = 0; j < Np1; ++j) {
+            // --- Backward transform: x-flux with xi-derivative ---
+            // RHS[v][l][k] += sx * sum_p w_p dPhi[p][k] * (sum_q w_q Phi[q][l] Fx[v][q][p])
+            for (int v = 0; v < 4; ++v) {
+                // Step A: project Fx in eta
+                // A[p][l] = sum_q w_q * Phi[q][l] * Fx[v][q][p]
+                for (int p = 0; p < Nq; ++p) {
+                    for (int l = 0; l < Np1; ++l) {
                         double s = 0.0;
                         for (int q = 0; q < Nq; ++q)
-                            s += wq[q] * Dq[q * Np1 + j] * F_gl[v * Nq + q];
+                            s += wq[q] * Phi[q * Np1 + l] * Fx[v * Nq * Nq + q * Nq + p];
+                        A[p * Np1 + l] = s;
+                    }
+                }
+                // Step B: derivative-project in xi
+                // RHS[v][l][k] += sx * sum_p w_p * dPhi[p][k] * A[p][l]
+                for (int l = 0; l < Np1; ++l) {
+                    for (int k = 0; k < Np1; ++k) {
+                        double s = 0.0;
+                        for (int p = 0; p < Nq; ++p)
+                            s += wq[p] * dPhi[p * Np1 + k] * A[p * Np1 + l];
+                        Re[v * Np2 + l * Np1 + k] += sx * s;
+                    }
+                }
+            }
 
-                        if (j == Np1 - 1) s -= fyT[v];
-                        if (j == 0)       s += fyB[v];
-
-                        RHS[idx(ex, ey, v, j, i, Nx, Np1)] += sy * s / ws[j];
+            // --- Backward transform: y-flux with eta-derivative ---
+            // RHS[v][l][k] += sy * sum_q w_q dPhi[q][l] * (sum_p w_p Phi[p][k] Gy[v][q][p])
+            for (int v = 0; v < 4; ++v) {
+                // Step A: project Gy in xi
+                // A[q][k] = sum_p w_p * Phi[p][k] * Gy[v][q][p]
+                for (int q = 0; q < Nq; ++q) {
+                    for (int k = 0; k < Np1; ++k) {
+                        double s = 0.0;
+                        for (int p = 0; p < Nq; ++p)
+                            s += wq[p] * Phi[p * Np1 + k] * Gy[v * Nq * Nq + q * Nq + p];
+                        A[q * Np1 + k] = s;
+                    }
+                }
+                // Step B: derivative-project in eta
+                // RHS[v][l][k] += sy * sum_q w_q * dPhi[q][l] * A[q][k]
+                for (int k = 0; k < Np1; ++k) {
+                    for (int l = 0; l < Np1; ++l) {
+                        double s = 0.0;
+                        for (int q = 0; q < Nq; ++q)
+                            s += wq[q] * dPhi[q * Np1 + l] * A[q * Np1 + k];
+                        Re[v * Np2 + l * Np1 + k] += sy * s;
                     }
                 }
             }
@@ -234,47 +237,110 @@ void volumeIntegral(const double* Q, double* RHS,
 }
 
 // ---------------------------------------------------------------------------
-// Surface integral (correction form, compatible with over-integrated volume)
+// Modal weak-form surface integral
 //
-// Uses the strong-form correction: -(F*·n - F_int·n) / (ws_perp * h/2)
-// applied only at boundary DOFs. This ensures consistency between the volume
-// integral's implicit boundary contribution and the surface correction,
-// regardless of the volume quadrature rule.
+// For each face, computes the Roe numerical flux at GL quadrature points,
+// projects onto the modal basis, and scatters to both adjacent elements.
+//
+// Vertical face (n = (1,0)):
+//   Left elem (right face):  RHS[v][l][k] -= (2/dx) PhiR[k] * sum_q w_q Phi[q][l] F*(q)
+//   Right elem (left face):  RHS[v][l][k] += (2/dx) PhiL[k] * sum_q w_q Phi[q][l] F*(q)
+//
+// Horizontal face (n = (0,1)):
+//   Bottom elem (top face):  RHS[v][l][k] -= (2/dy) PhiR[l] * sum_p w_p Phi[p][k] G*(p)
+//   Top elem (bottom face):  RHS[v][l][k] += (2/dy) PhiL[l] * sum_p w_p Phi[p][k] G*(p)
 // ---------------------------------------------------------------------------
 void surfaceIntegral(const double* Q, double* RHS,
-                     int Np1, const double* ws,
+                     int Np1, int Nq,
+                     const double* Phi,
+                     const double* PhiL, const double* PhiR,
+                     const double* wq,
                      int Nx, int Ny, double dx, double dy) {
+
+    int Np2 = Np1 * Np1;
+    double sx = 2.0 / dx;
+    double sy = 2.0 / dy;
+
+    std::vector<double> uL_face(4 * Nq), uR_face(4 * Nq);
+    std::vector<double> cL(Np1), cR(Np1);
+    std::vector<double> nflux_face(4 * Nq);
+    std::vector<double> f_proj(Np1);
 
     // --- Vertical faces (normal in x-direction) --------------------------
     for (int ey = 0; ey < Ny; ++ey) {
         for (int iface = 0; iface < Nx; ++iface) {
             int ex_L = (iface - 1 + Nx) % Nx;
             int ex_R = iface;
+            int elem_L = ey * Nx + ex_L;
+            int elem_R = ey * Nx + ex_R;
 
-            for (int j = 0; j < Np1; ++j) {
-                double qL[4], qR[4];
-                for (int v = 0; v < 4; ++v) {
-                    qL[v] = Q[idx(ex_L, ey, v, j, Np1 - 1, Nx, Np1)];
-                    qR[v] = Q[idx(ex_R, ey, v, j, 0, Nx, Np1)];
+            // Compute face states at GL eta-points
+            for (int v = 0; v < 4; ++v) {
+                // Left element at xi=+1: c_l = sum_k PhiR[k] * Q[v][l][k]
+                for (int l = 0; l < Np1; ++l) {
+                    double s = 0.0;
+                    for (int k = 0; k < Np1; ++k)
+                        s += PhiR[k] * Q[elem_L * 4 * Np2 + v * Np2 + l * Np1 + k];
+                    cL[l] = s;
+                }
+                // u_L(eta_q) = sum_l Phi[q][l] * c_l
+                for (int q = 0; q < Nq; ++q) {
+                    double s = 0.0;
+                    for (int l = 0; l < Np1; ++l)
+                        s += Phi[q * Np1 + l] * cL[l];
+                    uL_face[v * Nq + q] = s;
                 }
 
-                double nflux[4];
-                roeFlux(qL, qR, 1.0, 0.0, nflux);
+                // Right element at xi=-1: c_l = sum_k PhiL[k] * Q[v][l][k]
+                for (int l = 0; l < Np1; ++l) {
+                    double s = 0.0;
+                    for (int k = 0; k < Np1; ++k)
+                        s += PhiL[k] * Q[elem_R * 4 * Np2 + v * Np2 + l * Np1 + k];
+                    cR[l] = s;
+                }
+                for (int q = 0; q < Nq; ++q) {
+                    double s = 0.0;
+                    for (int l = 0; l < Np1; ++l)
+                        s += Phi[q * Np1 + l] * cR[l];
+                    uR_face[v * Nq + q] = s;
+                }
+            }
 
-                // Left element, right face (i=Np1-1), outward normal (+1,0)
-                double fx_int[4], fy_int[4];
-                euler::flux(qL, fx_int, fy_int);
-                double corr_R = 2.0 / (ws[Np1 - 1] * dx);
+            // Compute Roe flux at each GL face point
+            for (int q = 0; q < Nq; ++q) {
+                double qL[4], qR[4], nf[4];
+                for (int v = 0; v < 4; ++v) {
+                    qL[v] = uL_face[v * Nq + q];
+                    qR[v] = uR_face[v * Nq + q];
+                }
+                roeFlux(qL, qR, 1.0, 0.0, nf);
                 for (int v = 0; v < 4; ++v)
-                    RHS[idx(ex_L, ey, v, j, Np1 - 1, Nx, Np1)] -=
-                        corr_R * (nflux[v] - fx_int[v]);
+                    nflux_face[v * Nq + q] = nf[v];
+            }
 
-                // Right element, left face (i=0), outward normal (-1,0)
-                euler::flux(qR, fx_int, fy_int);
-                double corr_L = 2.0 / (ws[0] * dx);
-                for (int v = 0; v < 4; ++v)
-                    RHS[idx(ex_R, ey, v, j, 0, Nx, Np1)] -=
-                        corr_L * (-nflux[v] - (-fx_int[v]));
+            // Project and scatter to both elements
+            for (int v = 0; v < 4; ++v) {
+                // f_l = sum_q w_q * Phi[q][l] * nflux[v][q]
+                for (int l = 0; l < Np1; ++l) {
+                    double s = 0.0;
+                    for (int q = 0; q < Nq; ++q)
+                        s += wq[q] * Phi[q * Np1 + l] * nflux_face[v * Nq + q];
+                    f_proj[l] = s;
+                }
+
+                // Left element (right face): RHS -= sx * PhiR[k] * f_l
+                for (int l = 0; l < Np1; ++l) {
+                    for (int k = 0; k < Np1; ++k)
+                        RHS[elem_L * 4 * Np2 + v * Np2 + l * Np1 + k] -=
+                            sx * PhiR[k] * f_proj[l];
+                }
+
+                // Right element (left face): RHS += sx * PhiL[k] * f_l
+                for (int l = 0; l < Np1; ++l) {
+                    for (int k = 0; k < Np1; ++k)
+                        RHS[elem_R * 4 * Np2 + v * Np2 + l * Np1 + k] +=
+                            sx * PhiL[k] * f_proj[l];
+                }
             }
         }
     }
@@ -284,31 +350,76 @@ void surfaceIntegral(const double* Q, double* RHS,
         for (int jface = 0; jface < Ny; ++jface) {
             int ey_B = (jface - 1 + Ny) % Ny;
             int ey_T = jface;
+            int elem_B = ey_B * Nx + ex;
+            int elem_T = ey_T * Nx + ex;
 
-            for (int i = 0; i < Np1; ++i) {
-                double qB[4], qT[4];
-                for (int v = 0; v < 4; ++v) {
-                    qB[v] = Q[idx(ex, ey_B, v, Np1 - 1, i, Nx, Np1)];
-                    qT[v] = Q[idx(ex, ey_T, v, 0, i, Nx, Np1)];
+            // Compute face states at GL xi-points
+            for (int v = 0; v < 4; ++v) {
+                // Bottom element at eta=+1: c_k = sum_l PhiR[l] * Q[v][l][k]
+                for (int k = 0; k < Np1; ++k) {
+                    double s = 0.0;
+                    for (int l = 0; l < Np1; ++l)
+                        s += PhiR[l] * Q[elem_B * 4 * Np2 + v * Np2 + l * Np1 + k];
+                    cL[k] = s;
+                }
+                // u_B(xi_p) = sum_k Phi[p][k] * c_k
+                for (int p = 0; p < Nq; ++p) {
+                    double s = 0.0;
+                    for (int k = 0; k < Np1; ++k)
+                        s += Phi[p * Np1 + k] * cL[k];
+                    uL_face[v * Nq + p] = s;
                 }
 
-                double nflux[4];
-                roeFlux(qB, qT, 0.0, 1.0, nflux);
+                // Top element at eta=-1: c_k = sum_l PhiL[l] * Q[v][l][k]
+                for (int k = 0; k < Np1; ++k) {
+                    double s = 0.0;
+                    for (int l = 0; l < Np1; ++l)
+                        s += PhiL[l] * Q[elem_T * 4 * Np2 + v * Np2 + l * Np1 + k];
+                    cR[k] = s;
+                }
+                for (int p = 0; p < Nq; ++p) {
+                    double s = 0.0;
+                    for (int k = 0; k < Np1; ++k)
+                        s += Phi[p * Np1 + k] * cR[k];
+                    uR_face[v * Nq + p] = s;
+                }
+            }
 
-                // Bottom element, top face (j=Np1-1), outward normal (0,+1)
-                double fx_int[4], fy_int[4];
-                euler::flux(qB, fx_int, fy_int);
-                double corr_T = 2.0 / (ws[Np1 - 1] * dy);
+            // Compute Roe flux at each GL face point
+            for (int p = 0; p < Nq; ++p) {
+                double qB[4], qT[4], nf[4];
+                for (int v = 0; v < 4; ++v) {
+                    qB[v] = uL_face[v * Nq + p];
+                    qT[v] = uR_face[v * Nq + p];
+                }
+                roeFlux(qB, qT, 0.0, 1.0, nf);
                 for (int v = 0; v < 4; ++v)
-                    RHS[idx(ex, ey_B, v, Np1 - 1, i, Nx, Np1)] -=
-                        corr_T * (nflux[v] - fy_int[v]);
+                    nflux_face[v * Nq + p] = nf[v];
+            }
 
-                // Top element, bottom face (j=0), outward normal (0,-1)
-                euler::flux(qT, fx_int, fy_int);
-                double corr_B = 2.0 / (ws[0] * dy);
-                for (int v = 0; v < 4; ++v)
-                    RHS[idx(ex, ey_T, v, 0, i, Nx, Np1)] -=
-                        corr_B * (-nflux[v] - (-fy_int[v]));
+            // Project and scatter to both elements
+            for (int v = 0; v < 4; ++v) {
+                // f_k = sum_p w_p * Phi[p][k] * nflux[v][p]
+                for (int k = 0; k < Np1; ++k) {
+                    double s = 0.0;
+                    for (int p = 0; p < Nq; ++p)
+                        s += wq[p] * Phi[p * Np1 + k] * nflux_face[v * Nq + p];
+                    f_proj[k] = s;
+                }
+
+                // Bottom element (top face): RHS -= sy * PhiR[l] * f_k
+                for (int l = 0; l < Np1; ++l) {
+                    for (int k = 0; k < Np1; ++k)
+                        RHS[elem_B * 4 * Np2 + v * Np2 + l * Np1 + k] -=
+                            sy * PhiR[l] * f_proj[k];
+                }
+
+                // Top element (bottom face): RHS += sy * PhiL[l] * f_k
+                for (int l = 0; l < Np1; ++l) {
+                    for (int k = 0; k < Np1; ++k)
+                        RHS[elem_T * 4 * Np2 + v * Np2 + l * Np1 + k] +=
+                            sy * PhiL[l] * f_proj[k];
+                }
             }
         }
     }
