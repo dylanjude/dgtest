@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 // Isentropic vortex parameters
 static constexpr double gamma_ = 1.4;
@@ -50,8 +51,17 @@ static void vortexExact(double x, double y, double t, double* q) {
 
 int main(int argc, char* argv[]) {
     int Nx = 8, Ny = 8;
+    std::string deviceMode = "{mode: 'Serial'}";
     if (argc > 1) Nx = std::atoi(argv[1]);
     if (argc > 2) Ny = std::atoi(argv[2]);
+    if (argc > 3){
+      if(std::string(argv[3])=="CUDA")
+	deviceMode = "{mode: 'CUDA', device_id: 0}";
+      else
+	deviceMode = "{mode: '" + std::string(argv[3]) + "'}";	
+    }
+
+    std::printf("%s\n", deviceMode.c_str());
 
     int P = 3;
     double xmin = 0.0, xmax = 10.0;
@@ -59,12 +69,12 @@ int main(int argc, char* argv[]) {
     double T_final = 2.0;
     double CFL = 0.1;
 
-    std::printf("2D DG Euler Solver — Isentropic Vortex\n");
+    std::printf("2D DG Euler Solver — Isentropic Vortex (OCCA)\n");
     std::printf("  Nx=%d, Ny=%d, P=%d\n", Nx, Ny, P);
     std::printf("  Domain: [%.1f, %.1f] x [%.1f, %.1f]\n", xmin, xmax, ymin, ymax);
     std::printf("  T_final = %.2f, CFL = %.3f\n", T_final, CFL);
 
-    DGSolver solver(Nx, Ny, P, xmin, xmax, ymin, ymax);
+    DGSolver solver(Nx, Ny, P, xmin, xmax, ymin, ymax, deviceMode);
 
     // Set initial condition
     solver.setInitialCondition([](double x, double y, double* q) {

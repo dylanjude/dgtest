@@ -1,23 +1,27 @@
 #include "DGSolver.hpp"
 #include "Basis.hpp"
 #include "Euler.hpp"
-#include "Kernels.hpp"
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
 
+#ifndef DG2D_OKL_DIR
+#define DG2D_OKL_DIR "."
+#endif
+
 DGSolver::DGSolver(int Nx_, int Ny_, int P_,
-                   double xmin_, double xmax_, double ymin_, double ymax_)
+                   double xmin_, double xmax_, double ymin_, double ymax_,
+                   const std::string& deviceMode)
     : Nx(Nx_), Ny(Ny_), P(P_),
       xmin(xmin_), xmax(xmax_), ymin(ymin_), ymax(ymax_) {
     Np1 = P + 1;
     Np2 = Np1 * Np1;
     dx = (xmax - xmin) / Nx;
     dy = (ymax - ymin) / Ny;
+    Nelements = Nx * Ny;
+    totalDOF = Nelements * 4 * Np2;
 
-    totalDOF = Nx * Ny * 4 * Np2;
-
-    // GL quadrature nodes and weights (for over-integration)
+    // GL quadrature nodes and weights
     Nq = (int)std::ceil(3.0 * Np1 / 2.0);
     basis::glNodesWeights(Nq, nodes_q, weights_q);
 
@@ -35,13 +39,64 @@ DGSolver::DGSolver(int Nx_, int Ny_, int P_,
         PhiR[k] = phi;
     }
 
+    // Host arrays
     Q.resize(totalDOF, 0.0);
     RHS.resize(totalDOF, 0.0);
-    Qtmp.resize(totalDOF, 0.0);
-    k1.resize(totalDOF, 0.0);
-    k2.resize(totalDOF, 0.0);
-    k3.resize(totalDOF, 0.0);
-    k4.resize(totalDOF, 0.0);
+
+    // Setup OCCA device
+    device.setup(deviceMode);
+    std::printf("  OCCA device: %s\n", device.mode().c_str());
+
+    // Allocate device memory
+    o_Q    = device.malloc<double>(totalDOF);
+    o_RHS  = device.malloc<double>(totalDOF);
+    o_Qtmp = device.malloc<double>(totalDOF);
+    o_k1   = device.malloc<double>(totalDOF);
+    o_k2   = device.malloc<double>(totalDOF);
+    o_k3   = device.malloc<double>(totalDOF);
+    o_k4   = device.malloc<double>(totalDOF);
+
+    o_Phi  = device.malloc<double>(Nq * Np1);
+    o_dPhi = device.malloc<double>(Nq * Np1);
+    o_PhiL = device.malloc<double>(Np1);
+    o_PhiR = device.malloc<double>(Np1);
+    o_wq   = device.malloc<double>(Nq);
+    o_elemMaxS = device.malloc<double>(Nelements);
+
+    // Copy constant data to device
+    o_Phi.copyFrom(Phi.data());
+    o_dPhi.copyFrom(dPhi.data());
+    o_PhiL.copyFrom(PhiL.data());
+    o_PhiR.copyFrom(PhiR.data());
+    o_wq.copyFrom(weights_q.data());
+    
+    // Build OKL kernels with compile-time defines
+    int Nq2 = Nq * Nq;
+    occa::json props;
+    props["defines/p_Np1"] = Np1;
+    props["defines/p_Nq"]  = Nq;
+    props["defines/p_Np2"] = Np2;
+    props["defines/p_Nq2"] = Nq2;
+    props["defines/p_Nfields"] = 4;
+    props["defines/p_gamma"] = euler::gamma_;
+    props["defines/p_surfBlock"] = std::max(Nq, Np2);
+    // props["compiler_flags"] = "-O3 -include cmath";
+
+    std::string oklFile = std::string(DG2D_OKL_DIR) + "/dgKernels.okl";
+    // std::string oklFile = std::string(DG2D_OKL_DIR) + "/volKernel.okl";    
+    // std::string oklFile = "dgKernels.okl";
+
+    std::printf("oklfiles read from: %s\n", oklFile.c_str());
+
+    volumeK       = device.buildKernel(oklFile, "volumeKernel", props);
+    surfaceK      = device.buildKernel(oklFile, "surfaceKernel", props);
+    maxWavespeedK = device.buildKernel(oklFile, "maxWavespeedKernel", props);
+    zeroK         = device.buildKernel(oklFile, "zeroKernel", props);
+    rkStageK      = device.buildKernel(oklFile, "rkStageKernel", props);
+    rkFinalK      = device.buildKernel(oklFile, "rkFinalKernel", props);
+
+    std::printf("\ndone construct!\n");
+    
 }
 
 int DGSolver::idx(int ex, int ey, int var, int l, int k) const {
@@ -50,14 +105,12 @@ int DGSolver::idx(int ex, int ey, int var, int l, int k) const {
 }
 
 void DGSolver::setInitialCondition(StateFunc func) {
-    // L2-project initial condition onto modal basis using GL quadrature:
-    // q_hat[l][k] = sum_p sum_q w_p * w_q * phi_k(xi_p) * phi_l(eta_q) * f(x(xi_p), y(eta_q))
+    // L2-project initial condition onto modal basis using GL quadrature (host-side)
     std::vector<double> fval(4 * Nq * Nq);
     std::vector<double> temp(Nq * Np1);
 
     for (int ey = 0; ey < Ny; ++ey) {
         for (int ex = 0; ex < Nx; ++ex) {
-            // Evaluate initial condition at GL x GL points
             for (int q = 0; q < Nq; ++q) {
                 for (int p = 0; p < Nq; ++p) {
                     double x = xmin + ex * dx + 0.5 * dx * (1.0 + nodes_q[p]);
@@ -69,10 +122,7 @@ void DGSolver::setInitialCondition(StateFunc func) {
                 }
             }
 
-            // Two-step tensor-product projection
             for (int v = 0; v < 4; ++v) {
-                // Step 1: project in xi
-                // temp[q][k] = sum_p w_p * Phi[p][k] * fval[v][q][p]
                 for (int q = 0; q < Nq; ++q) {
                     for (int k = 0; k < Np1; ++k) {
                         double s = 0.0;
@@ -82,8 +132,6 @@ void DGSolver::setInitialCondition(StateFunc func) {
                     }
                 }
 
-                // Step 2: project in eta
-                // Q[v][l][k] = sum_q w_q * Phi[q][l] * temp[q][k]
                 for (int l = 0; l < Np1; ++l) {
                     for (int k = 0; k < Np1; ++k) {
                         double s = 0.0;
@@ -95,94 +143,59 @@ void DGSolver::setInitialCondition(StateFunc func) {
             }
         }
     }
+
+    // Copy to device
+    o_Q.copyFrom(Q.data());
 }
 
 void DGSolver::computeRHS() {
-    std::fill(RHS.begin(), RHS.end(), 0.0);
-    volumeIntegral(Q.data(), RHS.data(), Np1, Nq,
-                   Phi.data(), dPhi.data(), weights_q.data(),
-                   Nx, Ny, dx, dy);
-    surfaceIntegral(Q.data(), RHS.data(), Np1, Nq,
-                    Phi.data(), PhiL.data(), PhiR.data(), weights_q.data(),
-                    Nx, Ny, dx, dy);
+    double sx = 2.0 / dx;
+    double sy = 2.0 / dy;
+
+    zeroK(totalDOF, o_RHS);
+    volumeK(Nelements, sx, sy, o_Q, o_Phi, o_dPhi, o_wq, o_RHS);
+    surfaceK(Nelements, Nx, Ny, sx, sy, o_Q, o_Phi, o_PhiL, o_PhiR, o_wq, o_RHS);
 }
 
 void DGSolver::timeStep(double dt) {
-    // Classical RK4
-    // k1
+    // RK4 stages on device
+    // k1: RHS(Q), k1 = dt*RHS, Qtmp = Q + 0.5*k1
     computeRHS();
-    for (int i = 0; i < totalDOF; ++i) {
-        k1[i] = dt * RHS[i];
-        Qtmp[i] = Q[i] + 0.5 * k1[i];
-    }
+    rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k1);
 
-    // k2
-    std::swap(Q, Qtmp);
+    // k2: RHS(Qtmp), k2 = dt*RHS, Qtmp = Q + 0.5*k2
+    // Swap o_Q and o_Qtmp for computeRHS, then swap back
+    std::swap(o_Q, o_Qtmp);
     computeRHS();
-    std::swap(Q, Qtmp);
-    for (int i = 0; i < totalDOF; ++i) {
-        k2[i] = dt * RHS[i];
-        Qtmp[i] = Q[i] + 0.5 * k2[i];
-    }
+    std::swap(o_Q, o_Qtmp);
+    rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k2);
 
-    // k3
-    std::swap(Q, Qtmp);
+    // k3: RHS(Qtmp), k3 = dt*RHS, Qtmp = Q + k3
+    std::swap(o_Q, o_Qtmp);
     computeRHS();
-    std::swap(Q, Qtmp);
-    for (int i = 0; i < totalDOF; ++i) {
-        k3[i] = dt * RHS[i];
-        Qtmp[i] = Q[i] + k3[i];
-    }
+    std::swap(o_Q, o_Qtmp);
+    rkStageK(totalDOF, dt, 1.0, o_Q, o_RHS, o_Qtmp, o_k3);
 
-    // k4
-    std::swap(Q, Qtmp);
+    // k4: RHS(Qtmp), k4 = dt*RHS
+    std::swap(o_Q, o_Qtmp);
     computeRHS();
-    std::swap(Q, Qtmp);
-    for (int i = 0; i < totalDOF; ++i) {
-        k4[i] = dt * RHS[i];
-        Q[i] += (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]) / 6.0;
-    }
+    std::swap(o_Q, o_Qtmp);
+    rkStageK(totalDOF, dt, 0.0, o_Q, o_RHS, o_Qtmp, o_k4);
+
+    // Final update: Q += (k1 + 2*k2 + 2*k3 + k4) / 6
+    rkFinalK(totalDOF, o_Q, o_k1, o_k2, o_k3, o_k4);
 }
 
-double DGSolver::maxWavespeed() const {
+double DGSolver::maxWavespeed() {
+    maxWavespeedK(Nelements, o_Q, o_Phi, o_elemMaxS);
+
+    // Copy per-element max wavespeeds to host and reduce
+    std::vector<double> elemMaxS(Nelements);
+    o_elemMaxS.copyTo(elemMaxS.data());
+
     double maxS = 0.0;
-    std::vector<double> temp(Nq * Np1);
-    std::vector<double> uph(4 * Nq * Nq);
-
-    for (int ey = 0; ey < Ny; ++ey) {
-        for (int ex = 0; ex < Nx; ++ex) {
-            // Forward transform: modal -> physical at Nq x Nq GL points
-            for (int v = 0; v < 4; ++v) {
-                // Step 1: contract eta modes
-                for (int q = 0; q < Nq; ++q) {
-                    for (int k = 0; k < Np1; ++k) {
-                        double s = 0.0;
-                        for (int l = 0; l < Np1; ++l)
-                            s += Phi[q * Np1 + l] * Q[idx(ex, ey, v, l, k)];
-                        temp[q * Np1 + k] = s;
-                    }
-                }
-                // Step 2: contract xi modes
-                for (int q = 0; q < Nq; ++q) {
-                    for (int p = 0; p < Nq; ++p) {
-                        double s = 0.0;
-                        for (int k = 0; k < Np1; ++k)
-                            s += Phi[p * Np1 + k] * temp[q * Np1 + k];
-                        uph[v * Nq * Nq + q * Nq + p] = s;
-                    }
-                }
-            }
-
-            for (int q = 0; q < Nq; ++q) {
-                for (int p = 0; p < Nq; ++p) {
-                    double qloc[4];
-                    for (int v = 0; v < 4; ++v)
-                        qloc[v] = uph[v * Nq * Nq + q * Nq + p];
-                    maxS = std::max(maxS, euler::maxWavespeed(qloc));
-                }
-            }
-        }
-    }
+    for (int e = 0; e < Nelements; ++e)
+        maxS = std::max(maxS, elemMaxS[e]);
     return maxS;
 }
 
@@ -207,14 +220,15 @@ void DGSolver::run(double T, double CFL) {
     std::printf("  Finished: %d steps, t = %.10e\n", step, t);
 }
 
-double DGSolver::computeL2Error(StateFunc exact, int var) const {
+double DGSolver::computeL2Error(StateFunc exact, int var) {
+    // Copy Q back to host
+    o_Q.copyTo(Q.data());
+
     double err2 = 0.0;
     std::vector<double> temp(Nq * Np1);
 
     for (int ey = 0; ey < Ny; ++ey) {
         for (int ex = 0; ex < Nx; ++ex) {
-            // Forward transform for variable 'var'
-            // Step 1: contract eta modes
             for (int q = 0; q < Nq; ++q) {
                 for (int k = 0; k < Np1; ++k) {
                     double s = 0.0;
@@ -224,7 +238,6 @@ double DGSolver::computeL2Error(StateFunc exact, int var) const {
                 }
             }
 
-            // Step 2: contract xi modes + compute error
             for (int q = 0; q < Nq; ++q) {
                 for (int p = 0; p < Nq; ++p) {
                     double u_gl = 0.0;

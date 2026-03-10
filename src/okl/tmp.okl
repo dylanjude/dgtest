@@ -1,0 +1,551 @@
+// DG 2D Euler - OKL Kernels for OCCA
+// Compile-time defines: p_Np1, p_Nq, p_Np2, p_Nq2, p_Nfields, p_gamma
+
+// Helper: Euler pressure
+static double eulerPressure(const double rho, const double ru,
+                            const double rv, const double E) {
+  return (p_gamma - 1.0) * (E - 0.5 * (ru * ru + rv * rv) / rho);
+}
+
+// Helper: Euler flux
+static void eulerFlux(const double *q, double *fx, double *fy) {
+  const double rho = q[0];
+  const double u   = q[1] / rho;
+  const double v   = q[2] / rho;
+  const double p   = eulerPressure(rho, q[1], q[2], q[3]);
+  const double E   = q[3];
+
+  fx[0] = q[1];
+  fx[1] = q[1] * u + p;
+  fx[2] = q[1] * v;
+  fx[3] = (E + p) * u;
+
+  fy[0] = q[2];
+  fy[1] = q[2] * u;
+  fy[2] = q[2] * v + p;
+  fy[3] = (E + p) * v;
+}
+
+// Helper: Roe flux (normal = (nx, ny))
+static void roeFluxDevice(const double *qL, const double *qR,
+                          const double nx, const double ny,
+                          double *flux) {
+  const double rhoL = qL[0], uL = qL[1] / rhoL, vL = qL[2] / rhoL, EL = qL[3];
+  const double pL = (p_gamma - 1.0) * (EL - 0.5 * rhoL * (uL * uL + vL * vL));
+  const double HL = (EL + pL) / rhoL;
+
+  const double rhoR = qR[0], uR = qR[1] / rhoR, vR = qR[2] / rhoR, ER = qR[3];
+  const double pR = (p_gamma - 1.0) * (ER - 0.5 * rhoR * (uR * uR + vR * vR));
+  const double HR = (ER + pR) / rhoR;
+
+  const double sqrtRhoL = sqrt(rhoL);
+  const double sqrtRhoR = sqrt(rhoR);
+  const double denom = sqrtRhoL + sqrtRhoR;
+
+  const double u_hat = (sqrtRhoL * uL + sqrtRhoR * uR) / denom;
+  const double v_hat = (sqrtRhoL * vL + sqrtRhoR * vR) / denom;
+  const double H_hat = (sqrtRhoL * HL + sqrtRhoR * HR) / denom;
+  const double q2 = u_hat * u_hat + v_hat * v_hat;
+  const double a_hat = sqrt((p_gamma - 1.0) * (H_hat - 0.5 * q2));
+
+  const double Vn_hat = u_hat * nx + v_hat * ny;
+  const double VnL = uL * nx + vL * ny;
+  const double VnR = uR * nx + vR * ny;
+
+  double lam1 = Vn_hat - a_hat;
+  double lam2 = Vn_hat;
+  double lam3 = Vn_hat;
+  double lam4 = Vn_hat + a_hat;
+
+  const double eps = 0.1 * a_hat;
+  lam1 = (fabs(lam1) < eps) ? (lam1 * lam1 + eps * eps) / (2.0 * eps) : fabs(lam1);
+  lam2 = (fabs(lam2) < eps) ? (lam2 * lam2 + eps * eps) / (2.0 * eps) : fabs(lam2);
+  lam3 = (fabs(lam3) < eps) ? (lam3 * lam3 + eps * eps) / (2.0 * eps) : fabs(lam3);
+  lam4 = (fabs(lam4) < eps) ? (lam4 * lam4 + eps * eps) / (2.0 * eps) : fabs(lam4);
+
+  const double drho = rhoR - rhoL;
+  const double du   = uR - uL;
+  const double dv   = vR - vL;
+  const double dp   = pR - pL;
+  const double dVn  = VnR - VnL;
+
+  const double rho_hat = sqrtRhoL * sqrtRhoR;
+  const double w1 = (dp - rho_hat * a_hat * dVn) / (2.0 * a_hat * a_hat);
+  const double w4 = (dp + rho_hat * a_hat * dVn) / (2.0 * a_hat * a_hat);
+  const double w2 = drho - dp / (a_hat * a_hat);
+  const double dVt = du * (-ny) + dv * nx;
+  const double w3 = rho_hat * dVt;
+
+  Physical fluxes
+  double fxL[p_Nfields], fyL[p_Nfields], fxR[p_Nfields], fyR[p_Nfields];
+  eulerFlux(qL, fxL, fyL);
+  eulerFlux(qR, fxR, fyR);
+
+  double FL[p_Nfields], FR[p_Nfields];
+  for (int k = 0; k < p_Nfields; ++k) {
+    FL[k] = fxL[k] * nx + fyL[k] * ny;
+    FR[k] = fxR[k] * nx + fyR[k] * ny;
+  }
+
+  // Right eigenvectors dotted with wave strengths
+  // const double r1[p_Nfields] = {1.0, u_hat - a_hat * nx, v_hat - a_hat * ny, H_hat - a_hat * Vn_hat};
+  // const  double r1[p_Nfields] = {1.0, u_hat - a_hat * nx, v_hat - a_hat, 0.5};
+  // const double r3[p_Nfields] = {0.0, -ny, nx, u_hat * (-ny) + v_hat * nx};
+  // const double r4[p_Nfields] = {1.0, u_hat + a_hat * nx, v_hat + a_hat * ny, H_hat + a_hat * Vn_hat};
+
+  // Right eigenvectors
+  double r1[4] = {1.0,
+		  u_hat - a_hat * nx,
+		  v_hat - a_hat * ny,
+		  H_hat - a_hat * Vn_hat};
+  
+  double r2[4] = {1.0,
+		  u_hat,
+		  v_hat,
+		  0.5 * q2};
+  
+  double r3[4] = {0.0,
+		  -ny,
+		  nx,
+                    u_hat * (-ny) + v_hat * nx};
+
+    double r4[4] = {1.0,
+                    u_hat + a_hat * nx,
+                    v_hat + a_hat * ny,
+                    H_hat + a_hat * Vn_hat};
+  
+
+  // r1[0] = 1.0;
+  // r1[1] = u_hat - a_hat * nx;
+  // r1[2] = v_hat - a_hat * ny;
+  // r1[3] = H_hat - a_hat * Vn_hat;
+
+  // r2[0] = 1.0;
+  // r2[1] = u_hat - a_hat * nx;
+  // r2[2] = v_hat - a_hat;
+  // r2[3] = 0.5 * q2;
+
+  // r3[0] = 0.0;
+  // r3[1] = -ny;
+  // r3[2] = nx;
+  // r3[3] = u_hat * (-ny) + v_hat * nx;
+
+  // r4[0] = 1.0;
+  // r4[1] = u_hat + a_hat * nx;
+  // r4[2] = v_hat + a_hat * ny;
+  // r4[3] = H_hat + a_hat * Vn_hat;
+  
+  // double r2[p_Nfields];
+  // r2[0] = 1.0;
+  // r2[1]=u_hat;
+  // r2[2]=v_hat;
+  // r2[3]=0.5 * q2;
+  
+
+  for (int k = 0; k < p_Nfields; ++k) {
+    const double dissipation = lam1 * w1 * r1[k] + lam2 * w2 * r2[k]
+                             + lam3 * w3 * r3[k] + lam4 * w4 * r4[k];
+    flux[k] = 0.5 * (FL[k] + FR[k] - dissipation);
+  }
+}
+
+// ============================================================================
+// Volume kernel: one @outer per element, @inner over Nq x Nq quad points
+// ============================================================================
+@kernel void volumeKernel(const int Nelements,
+                          const double sx, const double sy,
+                          @restrict const double *Q,
+                          @restrict const double *Phi,
+                          @restrict const double *dPhi,
+                          @restrict const double *wq,
+                          @restrict double *RHS) {
+
+  for (int e = 0; e < Nelements; ++e; @outer) {
+
+    // @shared double s_Q[p_Nfields * p_Np2];
+    // @shared double s_Fx[p_Nfields * p_Nq2];
+    // @shared double s_Gy[p_Nfields * p_Nq2];
+
+  //   // Load modal coefficients into shared memory
+    for (int n = 0; n < p_Nq2; ++n; @inner) {
+  //     if (n < p_Nfields * p_Np2) {
+  //       s_Q[n] = Q[e * p_Nfields * p_Np2 + n];
+  //     }
+    }
+
+  //   // Load rest if Nfields*Np2 > Nq2
+  //   for (int n = 0; n < p_Nq2; ++n; @inner) {
+  //     const int offset = p_Nq2;
+  //     if (offset + n < p_Nfields * p_Np2) {
+  //       s_Q[offset + n] = Q[e * p_Nfields * p_Np2 + offset + n];
+  //     }
+  //   }
+
+  //   // Forward transform + flux evaluation
+  //   for (int n = 0; n < p_Nq2; ++n; @inner) {
+  //     const int q = n / p_Nq;  // eta quad index
+  //     const int p = n % p_Nq;  // xi quad index
+
+  //     // Forward transform: modal -> physical
+  //     double uph[p_Nfields];
+  //     for (int v = 0; v < p_Nfields; ++v) {
+  //       double temp[p_Np1];
+  //       // Step 1: contract eta modes -> temp[k]
+  //       for (int k = 0; k < p_Np1; ++k) {
+  //         double s = 0.0;
+  //         for (int l = 0; l < p_Np1; ++l)
+  //           s += Phi[q * p_Np1 + l] * s_Q[v * p_Np2 + l * p_Np1 + k];
+  //         temp[k] = s;
+  //       }
+  //       // Step 2: contract xi modes
+  //       double s = 0.0;
+  //       for (int k = 0; k < p_Np1; ++k)
+  //         s += Phi[p * p_Np1 + k] * temp[k];
+  //       uph[v] = s;
+  //     }
+
+  //     // Evaluate Euler fluxes
+  //     double fx[p_Nfields], fy[p_Nfields];
+  //     eulerFlux(uph, fx, fy);
+
+  //     for (int v = 0; v < p_Nfields; ++v) {
+  //       s_Fx[v * p_Nq2 + n] = fx[v];
+  //       s_Gy[v * p_Nq2 + n] = fy[v];
+  //     }
+  //   }
+
+  //   // Backward transform: accumulate into RHS
+  //   // Each thread handles one (l, k) mode pair
+  //   for (int n = 0; n < p_Nq2; ++n; @inner) {
+  //     if (n < p_Np2) {
+  //       const int l = n / p_Np1;  // eta mode
+  //       const int k = n % p_Np1;  // xi mode
+
+  //       for (int v = 0; v < p_Nfields; ++v) {
+  //         double vol_x = 0.0;
+  //         double vol_y = 0.0;
+
+  //         for (int qq = 0; qq < p_Nq; ++qq) {
+  //           double Ax = 0.0; // sum over p of w_p * dPhi[p][k] * Fx[v][qq][p]
+  //           double Ay = 0.0; // sum over p of w_p * Phi[p][k] * Gy[v][qq][p]
+  //           for (int pp = 0; pp < p_Nq; ++pp) {
+  //             Ax += wq[pp] * dPhi[pp * p_Np1 + k] * s_Fx[v * p_Nq2 + qq * p_Nq + pp];
+  //             Ay += wq[pp] * Phi[pp * p_Np1 + k] * s_Gy[v * p_Nq2 + qq * p_Nq + pp];
+  //           }
+  //           vol_x += wq[qq] * Phi[qq * p_Np1 + l] * Ax;
+  //           vol_y += wq[qq] * dPhi[qq * p_Np1 + l] * Ay;
+  //         }
+
+  //         RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sx * vol_x + sy * vol_y;
+  //       }
+  //     }
+  //   }
+  }
+}
+
+// // ============================================================================
+// // Surface kernel: one @outer per element, processes its own 4 faces
+// // Each element redundantly computes Roe flux (avoids race conditions)
+// // ============================================================================
+// @kernel void surfaceKernel(const int Nelements,
+//                            const int Nx, const int Ny,
+//                            const double sx, const double sy,
+//                            @restrict const double *Q,
+//                            @restrict const double *Phi,
+//                            @restrict const double *PhiL,
+//                            @restrict const double *PhiR,
+//                            @restrict const double *wq,
+//                            @restrict double *RHS) {
+
+//   for (int e = 0; e < Nelements; ++e; @outer) {
+
+//     @shared double s_nflux[p_Nfields * p_Nq];
+
+//     // Element coordinates
+//     const int ex = e % Nx;
+//     const int ey = e / Nx;
+
+//     // ---- Right face (xi = +1, normal = (+1, 0)) ----
+//     {
+//       const int ex_R = (ex + 1) % Nx;
+//       const int elem_R = ey * Nx + ex_R;
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Nq) {
+//           double qLoc[p_Nfields], qNbr[p_Nfields];
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double cL = 0.0;
+//             for (int l = 0; l < p_Np1; ++l) {
+//               double s = 0.0;
+//               for (int k = 0; k < p_Np1; ++k)
+//                 s += PhiR[k] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cL += Phi[n * p_Np1 + l] * s;
+//             }
+//             qLoc[v] = cL;
+
+//             double cR = 0.0;
+//             for (int l = 0; l < p_Np1; ++l) {
+//               double s = 0.0;
+//               for (int k = 0; k < p_Np1; ++k)
+//                 s += PhiL[k] * Q[elem_R * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cR += Phi[n * p_Np1 + l] * s;
+//             }
+//             qNbr[v] = cR;
+//           }
+
+//           double nf[p_Nfields];
+//           roeFluxDevice(qLoc, qNbr, 1.0, 0.0, nf);
+//           for (int v = 0; v < p_Nfields; ++v)
+//             s_nflux[v * p_Nq + n] = nf[v];
+//         }
+//       }
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Np2) {
+//           const int l = n / p_Np1;
+//           const int k = n % p_Np1;
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double fp = 0.0;
+//             for (int q = 0; q < p_Nq; ++q)
+//               fp += wq[q] * Phi[q * p_Np1 + l] * s_nflux[v * p_Nq + q];
+//             RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] -= sx * PhiR[k] * fp;
+//           }
+//         }
+//       }
+//     }
+
+//     // ---- Left face (xi = -1, normal = (-1, 0)) ----
+//     {
+//       const int ex_L = (ex - 1 + Nx) % Nx;
+//       const int elem_L = ey * Nx + ex_L;
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Nq) {
+//           double qLoc[p_Nfields], qNbr[p_Nfields];
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double cL = 0.0;
+//             for (int l = 0; l < p_Np1; ++l) {
+//               double s = 0.0;
+//               for (int k = 0; k < p_Np1; ++k)
+//                 s += PhiL[k] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cL += Phi[n * p_Np1 + l] * s;
+//             }
+//             qLoc[v] = cL;
+
+//             double cR = 0.0;
+//             for (int l = 0; l < p_Np1; ++l) {
+//               double s = 0.0;
+//               for (int k = 0; k < p_Np1; ++k)
+//                 s += PhiR[k] * Q[elem_L * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cR += Phi[n * p_Np1 + l] * s;
+//             }
+//             qNbr[v] = cR;
+//           }
+
+//           double nf[p_Nfields];
+//           roeFluxDevice(qNbr, qLoc, 1.0, 0.0, nf);
+//           for (int v = 0; v < p_Nfields; ++v)
+//             s_nflux[v * p_Nq + n] = nf[v];
+//         }
+//       }
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Np2) {
+//           const int l = n / p_Np1;
+//           const int k = n % p_Np1;
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double fp = 0.0;
+//             for (int q = 0; q < p_Nq; ++q)
+//               fp += wq[q] * Phi[q * p_Np1 + l] * s_nflux[v * p_Nq + q];
+//             RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sx * PhiL[k] * fp;
+//           }
+//         }
+//       }
+//     }
+
+//     // ---- Top face (eta = +1, normal = (0, +1)) ----
+//     {
+//       const int ey_T = (ey + 1) % Ny;
+//       const int elem_T = ey_T * Nx + ex;
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Nq) {
+//           double qLoc[p_Nfields], qNbr[p_Nfields];
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double cL = 0.0;
+//             for (int k = 0; k < p_Np1; ++k) {
+//               double s = 0.0;
+//               for (int l = 0; l < p_Np1; ++l)
+//                 s += PhiR[l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cL += Phi[n * p_Np1 + k] * s;
+//             }
+//             qLoc[v] = cL;
+
+//             double cR = 0.0;
+//             for (int k = 0; k < p_Np1; ++k) {
+//               double s = 0.0;
+//               for (int l = 0; l < p_Np1; ++l)
+//                 s += PhiL[l] * Q[elem_T * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cR += Phi[n * p_Np1 + k] * s;
+//             }
+//             qNbr[v] = cR;
+//           }
+
+//           double nf[p_Nfields];
+//           roeFluxDevice(qLoc, qNbr, 0.0, 1.0, nf);
+//           for (int v = 0; v < p_Nfields; ++v)
+//             s_nflux[v * p_Nq + n] = nf[v];
+//         }
+//       }
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Np2) {
+//           const int l = n / p_Np1;
+//           const int k = n % p_Np1;
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double fp = 0.0;
+//             for (int p = 0; p < p_Nq; ++p)
+//               fp += wq[p] * Phi[p * p_Np1 + k] * s_nflux[v * p_Nq + p];
+//             RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] -= sy * PhiR[l] * fp;
+//           }
+//         }
+//       }
+//     }
+
+//     // ---- Bottom face (eta = -1, normal = (0, -1)) ----
+//     {
+//       const int ey_B = (ey - 1 + Ny) % Ny;
+//       const int elem_B = ey_B * Nx + ex;
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Nq) {
+//           double qLoc[p_Nfields], qNbr[p_Nfields];
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double cL = 0.0;
+//             for (int k = 0; k < p_Np1; ++k) {
+//               double s = 0.0;
+//               for (int l = 0; l < p_Np1; ++l)
+//                 s += PhiL[l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cL += Phi[n * p_Np1 + k] * s;
+//             }
+//             qLoc[v] = cL;
+
+//             double cR = 0.0;
+//             for (int k = 0; k < p_Np1; ++k) {
+//               double s = 0.0;
+//               for (int l = 0; l < p_Np1; ++l)
+//                 s += PhiR[l] * Q[elem_B * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//               cR += Phi[n * p_Np1 + k] * s;
+//             }
+//             qNbr[v] = cR;
+//           }
+
+//           double nf[p_Nfields];
+//           roeFluxDevice(qNbr, qLoc, 0.0, 1.0, nf);
+//           for (int v = 0; v < p_Nfields; ++v)
+//             s_nflux[v * p_Nq + n] = nf[v];
+//         }
+//       }
+
+//       for (int n = 0; n < p_surfBlock; ++n; @inner) {
+//         if (n < p_Np2) {
+//           const int l = n / p_Np1;
+//           const int k = n % p_Np1;
+//           for (int v = 0; v < p_Nfields; ++v) {
+//             double fp = 0.0;
+//             for (int p = 0; p < p_Nq; ++p)
+//               fp += wq[p] * Phi[p * p_Np1 + k] * s_nflux[v * p_Nq + p];
+//             RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sy * PhiL[l] * fp;
+//           }
+//         }
+//       }
+//     }
+//   }
+// }
+
+// // ============================================================================
+// // Max wavespeed kernel: one element per @outer, reduce to per-element max
+// // ============================================================================
+// @kernel void maxWavespeedKernel(const int Nelements,
+//                                 @restrict const double *Q,
+//                                 @restrict const double *Phi,
+//                                 @restrict double *elemMaxS) {
+
+//   for (int e = 0; e < Nelements; ++e; @outer) {
+
+//     @shared double s_maxS[p_Nq2];
+
+//     for (int n = 0; n < p_Nq2; ++n; @inner) {
+//       const int q = n / p_Nq;
+//       const int p = n % p_Nq;
+
+//       double uph[p_Nfields];
+//       for (int v = 0; v < p_Nfields; ++v) {
+//         double temp[p_Np1];
+//         for (int k = 0; k < p_Np1; ++k) {
+//           double s = 0.0;
+//           for (int l = 0; l < p_Np1; ++l)
+//             s += Phi[q * p_Np1 + l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+//           temp[k] = s;
+//         }
+//         double s = 0.0;
+//         for (int k = 0; k < p_Np1; ++k)
+//           s += Phi[p * p_Np1 + k] * temp[k];
+//         uph[v] = s;
+//       }
+
+//       // Wavespeed = |u| + |v| + a
+//       const double rho = uph[0];
+//       const double u_abs = fabs(uph[1] / rho);
+//       const double v_abs = fabs(uph[2] / rho);
+//       const double pp = eulerPressure(rho, uph[1], uph[2], uph[3]);
+//       const double a = sqrt(p_gamma * pp / rho);
+//       s_maxS[n] = u_abs + v_abs + a;
+//     }
+
+//     // Serial reduction within the block
+//     for (int n = 0; n < p_Nq2; ++n; @inner) {
+//       if (n == 0) {
+//         double mx = s_maxS[0];
+//         for (int i = 1; i < p_Nq2; ++i) {
+//           if (s_maxS[i] > mx) mx = s_maxS[i];
+//         }
+//         elemMaxS[e] = mx;
+//       }
+//     }
+//   }
+// }
+
+// // ============================================================================
+// // Simple element-wise kernels for RK4 and zeroing
+// // ============================================================================
+// @kernel void zeroKernel(const int N, @restrict double *v) {
+//   for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+//     v[n] = 0.0;
+//   }
+// }
+
+// // RK stage: Qtmp = Q + a * RHS, k_stage = dt * RHS
+// @kernel void rkStageKernel(const int N, const double dt, const double a,
+//                            @restrict const double *Q,
+//                            @restrict const double *RHS_in,
+//                            @restrict double *Qtmp,
+//                            @restrict double *k_stage) {
+//   for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+//     const double r = RHS_in[n];
+//     k_stage[n] = dt * r;
+//     Qtmp[n] = Q[n] + a * dt * r;
+//   }
+// }
+
+// // RK final update: Q += (k1 + 2*k2 + 2*k3 + k4) / 6
+// @kernel void rkFinalKernel(const int N,
+//                            @restrict double *Q,
+//                            @restrict const double *k1,
+//                            @restrict const double *k2,
+//                            @restrict const double *k3,
+//                            @restrict const double *k4) {
+//   for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+//     Q[n] += (k1[n] + 2.0 * k2[n] + 2.0 * k3[n] + k4[n]) / 6.0;
+//   }
+// }
