@@ -80,20 +80,20 @@ DGSolver::DGSolver(int Nx_, int Ny_, int P_,
     props["defines/p_Nfields"] = 4;
     props["defines/p_gamma"] = euler::gamma_;
     props["defines/p_surfBlock"] = std::max(Nq, Np2);
-    // props["compiler_flags"] = "-O3 -include cmath";
+    occa::json includePaths;
+    includePaths.asArray();
+    includePaths += std::string(DG2D_OKL_DIR);
+    props["okl/include_paths"] = includePaths;
 
-    std::string oklFile = std::string(DG2D_OKL_DIR) + "/dgKernels.okl";
-    // std::string oklFile = std::string(DG2D_OKL_DIR) + "/volKernel.okl";    
-    // std::string oklFile = "dgKernels.okl";
+    std::string oklDir = std::string(DG2D_OKL_DIR) + "/";
+    std::printf("oklfiles read from: %s\n", oklDir.c_str());
 
-    std::printf("oklfiles read from: %s\n", oklFile.c_str());
-
-    volumeK       = device.buildKernel(oklFile, "volumeKernel", props);
-    surfaceK      = device.buildKernel(oklFile, "surfaceKernel", props);
-    maxWavespeedK = device.buildKernel(oklFile, "maxWavespeedKernel", props);
-    zeroK         = device.buildKernel(oklFile, "zeroKernel", props);
-    rkStageK      = device.buildKernel(oklFile, "rkStageKernel", props);
-    rkFinalK      = device.buildKernel(oklFile, "rkFinalKernel", props);
+    volumeK       = device.buildKernel(oklDir + "volumeKernel.okl", "volumeKernel", props);
+    surfaceK      = device.buildKernel(oklDir + "surfaceKernel.okl", "surfaceKernel", props);
+    maxWavespeedK = device.buildKernel(oklDir + "maxWavespeedKernel.okl", "maxWavespeedKernel", props);
+    zeroK         = device.buildKernel(oklDir + "rkKernels.okl", "zeroKernel", props);
+    rkStageK      = device.buildKernel(oklDir + "rkKernels.okl", "rkStageKernel", props);
+    rkFinalK      = device.buildKernel(oklDir + "rkKernels.okl", "rkFinalKernel", props);
 
     std::printf("\ndone construct!\n");
     

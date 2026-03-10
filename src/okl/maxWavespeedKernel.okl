@@ -1,0 +1,51 @@
+#include "eulerHelpers.h"
+
+@kernel void maxWavespeedKernel(const int Nelements,
+                                @restrict const double *Q,
+                                @restrict const double *Phi,
+                                @restrict double *elemMaxS) {
+
+  for (int e = 0; e < Nelements; ++e; @outer) {
+
+    @shared double s_maxS[p_Nq2];
+
+    for (int n = 0; n < p_Nq2; ++n; @inner) {
+      const int q = n / p_Nq;
+      const int p = n % p_Nq;
+
+      double uph[p_Nfields];
+      for (int v = 0; v < p_Nfields; ++v) {
+        double temp[p_Np1];
+        for (int k = 0; k < p_Np1; ++k) {
+          double s = 0.0;
+          for (int l = 0; l < p_Np1; ++l)
+            s += Phi[q * p_Np1 + l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+          temp[k] = s;
+        }
+        double s = 0.0;
+        for (int k = 0; k < p_Np1; ++k)
+          s += Phi[p * p_Np1 + k] * temp[k];
+        uph[v] = s;
+      }
+
+      // Wavespeed = |u| + |v| + a
+      const double rho = uph[0];
+      const double u_abs = fabs(uph[1] / rho);
+      const double v_abs = fabs(uph[2] / rho);
+      const double pp = eulerPressure(rho, uph[1], uph[2], uph[3]);
+      const double a = sqrt(p_gamma * pp / rho);
+      s_maxS[n] = u_abs + v_abs + a;
+    }
+
+    // Serial reduction within the block
+    for (int n = 0; n < p_Nq2; ++n; @inner) {
+      if (n == 0) {
+        double mx = s_maxS[0];
+        for (int i = 1; i < p_Nq2; ++i) {
+          if (s_maxS[i] > mx) mx = s_maxS[i];
+        }
+        elemMaxS[e] = mx;
+      }
+    }
+  }
+}

@@ -1,0 +1,217 @@
+#include "eulerHelpers.h"
+
+@kernel void surfaceKernel(const int Nelements,
+                           const int Nx, const int Ny,
+                           const double sx, const double sy,
+                           @restrict const double *Q,
+                           @restrict const double *Phi,
+                           @restrict const double *PhiL,
+                           @restrict const double *PhiR,
+                           @restrict const double *wq,
+                           @restrict double *RHS) {
+
+  for (int e = 0; e < Nelements; ++e; @outer) {
+
+    @shared double s_nflux[p_Nfields * p_Nq];
+
+    // Element coordinates
+    const int ex = e % Nx;
+    const int ey = e / Nx;
+
+    // ---- Right face (xi = +1, normal = (+1, 0)) ----
+    {
+      const int ex_R = (ex + 1) % Nx;
+      const int elem_R = ey * Nx + ex_R;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq) {
+          double qLoc[p_Nfields], qNbr[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            double cL = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double s = 0.0;
+              for (int k = 0; k < p_Np1; ++k)
+                s += PhiR[k] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cL += Phi[n * p_Np1 + l] * s;
+            }
+            qLoc[v] = cL;
+
+            double cR = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double s = 0.0;
+              for (int k = 0; k < p_Np1; ++k)
+                s += PhiL[k] * Q[elem_R * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cR += Phi[n * p_Np1 + l] * s;
+            }
+            qNbr[v] = cR;
+          }
+
+          double nf[p_Nfields];
+          roeFluxDevice(qLoc, qNbr, 1.0, 0.0, nf);
+          for (int v = 0; v < p_Nfields; ++v)
+            s_nflux[v * p_Nq + n] = nf[v];
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np2) {
+          const int l = n / p_Np1;
+          const int k = n % p_Np1;
+          for (int v = 0; v < p_Nfields; ++v) {
+            double fp = 0.0;
+            for (int q = 0; q < p_Nq; ++q)
+              fp += wq[q] * Phi[q * p_Np1 + l] * s_nflux[v * p_Nq + q];
+            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] -= sx * PhiR[k] * fp;
+          }
+        }
+      }
+    }
+
+    // ---- Left face (xi = -1, normal = (-1, 0)) ----
+    {
+      const int ex_L = (ex - 1 + Nx) % Nx;
+      const int elem_L = ey * Nx + ex_L;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq) {
+          double qLoc[p_Nfields], qNbr[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            double cL = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double s = 0.0;
+              for (int k = 0; k < p_Np1; ++k)
+                s += PhiL[k] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cL += Phi[n * p_Np1 + l] * s;
+            }
+            qLoc[v] = cL;
+
+            double cR = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double s = 0.0;
+              for (int k = 0; k < p_Np1; ++k)
+                s += PhiR[k] * Q[elem_L * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cR += Phi[n * p_Np1 + l] * s;
+            }
+            qNbr[v] = cR;
+          }
+
+          double nf[p_Nfields];
+          roeFluxDevice(qNbr, qLoc, 1.0, 0.0, nf);
+          for (int v = 0; v < p_Nfields; ++v)
+            s_nflux[v * p_Nq + n] = nf[v];
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np2) {
+          const int l = n / p_Np1;
+          const int k = n % p_Np1;
+          for (int v = 0; v < p_Nfields; ++v) {
+            double fp = 0.0;
+            for (int q = 0; q < p_Nq; ++q)
+              fp += wq[q] * Phi[q * p_Np1 + l] * s_nflux[v * p_Nq + q];
+            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sx * PhiL[k] * fp;
+          }
+        }
+      }
+    }
+
+    // ---- Top face (eta = +1, normal = (0, +1)) ----
+    {
+      const int ey_T = (ey + 1) % Ny;
+      const int elem_T = ey_T * Nx + ex;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq) {
+          double qLoc[p_Nfields], qNbr[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            double cL = 0.0;
+            for (int k = 0; k < p_Np1; ++k) {
+              double s = 0.0;
+              for (int l = 0; l < p_Np1; ++l)
+                s += PhiR[l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cL += Phi[n * p_Np1 + k] * s;
+            }
+            qLoc[v] = cL;
+
+            double cR = 0.0;
+            for (int k = 0; k < p_Np1; ++k) {
+              double s = 0.0;
+              for (int l = 0; l < p_Np1; ++l)
+                s += PhiL[l] * Q[elem_T * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cR += Phi[n * p_Np1 + k] * s;
+            }
+            qNbr[v] = cR;
+          }
+
+          double nf[p_Nfields];
+          roeFluxDevice(qLoc, qNbr, 0.0, 1.0, nf);
+          for (int v = 0; v < p_Nfields; ++v)
+            s_nflux[v * p_Nq + n] = nf[v];
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np2) {
+          const int l = n / p_Np1;
+          const int k = n % p_Np1;
+          for (int v = 0; v < p_Nfields; ++v) {
+            double fp = 0.0;
+            for (int p = 0; p < p_Nq; ++p)
+              fp += wq[p] * Phi[p * p_Np1 + k] * s_nflux[v * p_Nq + p];
+            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] -= sy * PhiR[l] * fp;
+          }
+        }
+      }
+    }
+
+    // ---- Bottom face (eta = -1, normal = (0, -1)) ----
+    {
+      const int ey_B = (ey - 1 + Ny) % Ny;
+      const int elem_B = ey_B * Nx + ex;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq) {
+          double qLoc[p_Nfields], qNbr[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            double cL = 0.0;
+            for (int k = 0; k < p_Np1; ++k) {
+              double s = 0.0;
+              for (int l = 0; l < p_Np1; ++l)
+                s += PhiL[l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cL += Phi[n * p_Np1 + k] * s;
+            }
+            qLoc[v] = cL;
+
+            double cR = 0.0;
+            for (int k = 0; k < p_Np1; ++k) {
+              double s = 0.0;
+              for (int l = 0; l < p_Np1; ++l)
+                s += PhiR[l] * Q[elem_B * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
+              cR += Phi[n * p_Np1 + k] * s;
+            }
+            qNbr[v] = cR;
+          }
+
+          double nf[p_Nfields];
+          roeFluxDevice(qNbr, qLoc, 0.0, 1.0, nf);
+          for (int v = 0; v < p_Nfields; ++v)
+            s_nflux[v * p_Nq + n] = nf[v];
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np2) {
+          const int l = n / p_Np1;
+          const int k = n % p_Np1;
+          for (int v = 0; v < p_Nfields; ++v) {
+            double fp = 0.0;
+            for (int p = 0; p < p_Nq; ++p)
+              fp += wq[p] * Phi[p * p_Np1 + k] * s_nflux[v * p_Nq + p];
+            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sy * PhiL[l] * fp;
+          }
+        }
+      }
+    }
+  }
+}

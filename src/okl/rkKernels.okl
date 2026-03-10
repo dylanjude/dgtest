@@ -1,0 +1,30 @@
+@kernel void zeroKernel(const int N, @restrict double *v) {
+  for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+    v[n] = 0.0;
+  }
+}
+
+// RK stage: Qtmp = Q + a * RHS, k_stage = dt * RHS
+@kernel void rkStageKernel(const int N, const double dt, const double a,
+                           @restrict const double *Q,
+                           @restrict const double *RHS_in,
+                           @restrict double *Qtmp,
+                           @restrict double *k_stage) {
+  for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+    const double r = RHS_in[n];
+    k_stage[n] = dt * r;
+    Qtmp[n] = Q[n] + a * dt * r;
+  }
+}
+
+// RK final update: Q += (k1 + 2*k2 + 2*k3 + k4) / 6
+@kernel void rkFinalKernel(const int N,
+                           @restrict double *Q,
+                           @restrict const double *k1,
+                           @restrict const double *k2,
+                           @restrict const double *k3,
+                           @restrict const double *k4) {
+  for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+    Q[n] += (k1[n] + 2.0 * k2[n] + 2.0 * k3[n] + k4[n]) / 6.0;
+  }
+}
