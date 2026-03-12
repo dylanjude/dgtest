@@ -95,8 +95,11 @@ DGSolver::DGSolver(int Nx_, int Ny_, int P_,
     rkStageK      = device.buildKernel(oklDir + "rkKernels.okl", "rkStageKernel", props);
     rkFinalK      = device.buildKernel(oklDir + "rkKernels.okl", "rkFinalKernel", props);
 
+    // Initialize timers
+    timers.setDevice(device);
+
     std::printf("\ndone construct!\n");
-    
+
 }
 
 int DGSolver::idx(int ex, int ey, int var, int l, int k) const {
@@ -153,41 +156,58 @@ void DGSolver::computeRHS() {
     double sy = 2.0 / dy;
 
     zeroK(totalDOF, o_RHS);
+
+    timers.tick("volume");
     volumeK(Nelements, sx, sy, o_Q, o_Phi, o_dPhi, o_wq, o_RHS);
+    timers.tock("volume");
+
+    timers.tick("surface");
     surfaceK(Nelements, Nx, Ny, sx, sy, o_Q, o_Phi, o_PhiL, o_PhiR, o_wq, o_RHS);
+    timers.tock("surface");
 }
 
 void DGSolver::timeStep(double dt) {
     // RK4 stages on device
     // k1: RHS(Q), k1 = dt*RHS, Qtmp = Q + 0.5*k1
     computeRHS();
+    timers.tick("rkUpdate");
     rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k1);
+    timers.tock("rkUpdate");
 
     // k2: RHS(Qtmp), k2 = dt*RHS, Qtmp = Q + 0.5*k2
-    // Swap o_Q and o_Qtmp for computeRHS, then swap back
     std::swap(o_Q, o_Qtmp);
     computeRHS();
     std::swap(o_Q, o_Qtmp);
+    timers.tick("rkUpdate");
     rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k2);
+    timers.tock("rkUpdate");
 
     // k3: RHS(Qtmp), k3 = dt*RHS, Qtmp = Q + k3
     std::swap(o_Q, o_Qtmp);
     computeRHS();
     std::swap(o_Q, o_Qtmp);
+    timers.tick("rkUpdate");
     rkStageK(totalDOF, dt, 1.0, o_Q, o_RHS, o_Qtmp, o_k3);
+    timers.tock("rkUpdate");
 
     // k4: RHS(Qtmp), k4 = dt*RHS
     std::swap(o_Q, o_Qtmp);
     computeRHS();
     std::swap(o_Q, o_Qtmp);
+    timers.tick("rkUpdate");
     rkStageK(totalDOF, dt, 0.0, o_Q, o_RHS, o_Qtmp, o_k4);
+    timers.tock("rkUpdate");
 
     // Final update: Q += (k1 + 2*k2 + 2*k3 + k4) / 6
+    timers.tick("rkUpdate");
     rkFinalK(totalDOF, o_Q, o_k1, o_k2, o_k3, o_k4);
+    timers.tock("rkUpdate");
 }
 
 double DGSolver::maxWavespeed() {
+    timers.tick("maxWavespeed");
     maxWavespeedK(Nelements, o_Q, o_Phi, o_elemMaxS);
+    timers.tock("maxWavespeed");
 
     // Copy per-element max wavespeeds to host and reduce
     std::vector<double> elemMaxS(Nelements);
@@ -218,6 +238,8 @@ void DGSolver::run(double T, double CFL) {
         }
     }
     std::printf("  Finished: %d steps, t = %.10e\n", step, t);
+
+    timers.summary();
 }
 
 double DGSolver::computeL2Error(StateFunc exact, int var) {

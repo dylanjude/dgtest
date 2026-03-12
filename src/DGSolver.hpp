@@ -3,6 +3,7 @@
 #include <functional>
 #include <string>
 #include <occa.hpp>
+#include "occa_timer.h"
 
 class DGSolver {
 public:
@@ -34,6 +35,9 @@ public:
     // OCCA kernels
     occa::kernel volumeK, surfaceK, maxWavespeedK;
     occa::kernel zeroK, rkStageK, rkFinalK;
+
+    // Timers
+    TimerSet timers;
 
     DGSolver(int Nx, int Ny, int P,
              double xmin, double xmax, double ymin, double ymax,
