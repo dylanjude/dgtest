@@ -1,10 +1,38 @@
+// ============================================================================
+// rkKernels.okl — Classical 4th-order Runge-Kutta (RK4) time integration
+//
+// RK4 advances the ODE  dQ/dt = RHS(Q)  from time t to t + dt using:
+//
+//   k1 = dt * RHS(Q)
+//   k2 = dt * RHS(Q + 0.5*k1)
+//   k3 = dt * RHS(Q + 0.5*k3)
+//   k4 = dt * RHS(Q + k3)
+//   Q_new = Q + (k1 + 2*k2 + 2*k3 + k4) / 6
+//
+// These kernels are point-wise operations on the global DOF array
+// (Nelements * 5 * Np entries).  They know nothing about elements,
+// modes, or physics — they just operate on flat arrays.
+//
+// The @tile directive splits the loop into @outer (thread blocks) and
+// @inner (threads within a block) with 256 threads per block.
+// ============================================================================
+
+// Zero an array (used to clear RHS before each RK stage)
 @kernel void zeroKernel(const int N, @restrict double *v) {
   for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
     v[n] = 0.0;
   }
 }
 
-// RK stage: Qtmp = Q + a * RHS, k_stage = dt * RHS
+// RK stage kernel: computes one intermediate stage.
+//   k_stage[n] = dt * RHS[n]               (store the stage derivative)
+//   Qtmp[n]    = Q[n] + a * dt * RHS[n]    (advance to the evaluation point)
+//
+// The parameter 'a' controls how far to step:
+//   Stage 1 (k1): a = 0.5  ->  Qtmp = Q + 0.5*dt*RHS  (midpoint)
+//   Stage 2 (k2): a = 0.5  ->  Qtmp = Q + 0.5*dt*RHS  (midpoint again)
+//   Stage 3 (k3): a = 1.0  ->  Qtmp = Q + dt*RHS      (full step)
+//   Stage 4 (k4): a = 0.0  ->  Qtmp unused (just stores k4 = dt*RHS)
 @kernel void rkStageKernel(const int N, const double dt, const double a,
                            @restrict const double *Q,
                            @restrict const double *RHS_in,
@@ -17,7 +45,8 @@
   }
 }
 
-// RK final update: Q += (k1 + 2*k2 + 2*k3 + k4) / 6
+// RK final update: combine the four stages with the standard RK4 weights.
+//   Q[n] += (k1 + 2*k2 + 2*k3 + k4) / 6
 @kernel void rkFinalKernel(const int N,
                            @restrict double *Q,
                            @restrict const double *k1,

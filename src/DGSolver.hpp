@@ -7,15 +7,18 @@
 
 class DGSolver {
 public:
-    int Nx, Ny, P;
-    double xmin, xmax, ymin, ymax;
-    double dx, dy;
+    int Nx, Ny, Nz, N;
+    double xmin, xmax, ymin, ymax, zmin, zmax;
+    double dx, dy, dz;
 
     int Np1;      // P + 1 (number of modes per direction)
     int Np2;      // (P+1)^2
+    int Np;      // (P+1)^3
     int Nq;       // number of GL quadrature points per direction
-    int totalDOF; // Nx * Ny * 4 * Np2
-    int Nelements; // Nx * Ny
+    int Nq2;      // Nq^2
+    int Nq3;      // Nq^3
+    int totalDOF; // Nelements * 5 * Np
+    int Nelements; // Nx * Ny * Nz
 
     std::vector<double> nodes_q, weights_q; // 1D GL quadrature nodes/weights
     std::vector<double> Phi;   // modal basis at GL points (Nq x Np1)
@@ -39,15 +42,16 @@ public:
     // Timers
     TimerSet timers;
 
-    DGSolver(int Nx, int Ny, int P,
+    DGSolver(int Nx, int Ny, int Nz, int N,
              double xmin, double xmax, double ymin, double ymax,
+             double zmin, double zmax,
              const std::string& deviceMode = "mode: 'Serial'");
 
-    // Index into Q/RHS arrays: (ex, ey, var, l, k)
-    int idx(int ex, int ey, int var, int l, int k) const;
+    // Index into Q/RHS arrays: (ex, ey, ez, var, m, l, k)
+    int idx(int ex, int ey, int ez, int var, int m, int l, int k) const;
 
     // Set initial condition by L2-projecting func onto modal basis
-    using StateFunc = std::function<void(double x, double y, double* q)>;
+    using StateFunc = std::function<void(double x, double y, double z, double* q)>;
     void setInitialCondition(StateFunc func);
 
     // Compute right-hand side (launches GPU kernels)

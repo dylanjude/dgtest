@@ -9,20 +9,26 @@
 #define DG2D_OKL_DIR "."
 #endif
 
-DGSolver::DGSolver(int Nx_, int Ny_, int P_,
+DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
                    double xmin_, double xmax_, double ymin_, double ymax_,
+                   double zmin_, double zmax_,
                    const std::string& deviceMode)
-    : Nx(Nx_), Ny(Ny_), P(P_),
-      xmin(xmin_), xmax(xmax_), ymin(ymin_), ymax(ymax_) {
-    Np1 = P + 1;
+    : Nx(Nx_), Ny(Ny_), Nz(Nz_), N(N_),
+      xmin(xmin_), xmax(xmax_), ymin(ymin_), ymax(ymax_),
+      zmin(zmin_), zmax(zmax_) {
+    Np1 = N + 1;
     Np2 = Np1 * Np1;
+    Np = Np1 * Np1 * Np1;
     dx = (xmax - xmin) / Nx;
     dy = (ymax - ymin) / Ny;
-    Nelements = Nx * Ny;
-    totalDOF = Nelements * 4 * Np2;
+    dz = (zmax - zmin) / Nz;
+    Nelements = Nx * Ny * Nz;
+    totalDOF = Nelements * 5 * Np;
 
     // GL quadrature nodes and weights
     Nq = (int)std::ceil(3.0 * Np1 / 2.0);
+    Nq2 = Nq * Nq;
+    Nq3 = Nq * Nq * Nq;
     basis::glNodesWeights(Nq, nodes_q, weights_q);
 
     // Modal basis operators at GL quadrature points
@@ -69,17 +75,18 @@ DGSolver::DGSolver(int Nx_, int Ny_, int P_,
     o_PhiL.copyFrom(PhiL.data());
     o_PhiR.copyFrom(PhiR.data());
     o_wq.copyFrom(weights_q.data());
-    
+
     // Build OKL kernels with compile-time defines
-    int Nq2 = Nq * Nq;
     occa::json props;
     props["defines/p_Np1"] = Np1;
-    props["defines/p_Nq"]  = Nq;
     props["defines/p_Np2"] = Np2;
+    props["defines/p_Np"] = Np;
+    props["defines/p_Nq"]  = Nq;
     props["defines/p_Nq2"] = Nq2;
-    props["defines/p_Nfields"] = 4;
+    props["defines/p_Nq3"] = Nq3;
+    props["defines/p_Nfields"] = 5;
     props["defines/p_gamma"] = euler::gamma_;
-    props["defines/p_surfBlock"] = std::max(Nq, Np2);
+    props["defines/p_surfBlock"] = std::max(Nq2, Np);
     occa::json includePaths;
     includePaths.asArray();
     includePaths += std::string(DG2D_OKL_DIR);
@@ -102,45 +109,71 @@ DGSolver::DGSolver(int Nx_, int Ny_, int P_,
 
 }
 
-int DGSolver::idx(int ex, int ey, int var, int l, int k) const {
-    int elem = ey * Nx + ex;
-    return elem * 4 * Np2 + var * Np2 + l * Np1 + k;
+int DGSolver::idx(int ex, int ey, int ez, int var, int m, int l, int k) const {
+    int elem = ez * Nx * Ny + ey * Nx + ex;
+    return elem * 5 * Np + var * Np + m * Np2 + l * Np1 + k;
 }
 
 void DGSolver::setInitialCondition(StateFunc func) {
-    // L2-project initial condition onto modal basis using GL quadrature (host-side)
-    std::vector<double> fval(4 * Nq * Nq);
-    std::vector<double> temp(Nq * Np1);
+    // L2-project initial condition onto 3D modal basis using GL quadrature (host-side)
+    std::vector<double> fval(5 * Nq3);
+    std::vector<double> temp1(Nq2 * Np1);   // after xi contraction
+    std::vector<double> temp2(Nq * Np2);     // after eta contraction
 
-    for (int ey = 0; ey < Ny; ++ey) {
-        for (int ex = 0; ex < Nx; ++ex) {
-            for (int q = 0; q < Nq; ++q) {
-                for (int p = 0; p < Nq; ++p) {
-                    double x = xmin + ex * dx + 0.5 * dx * (1.0 + nodes_q[p]);
-                    double y = ymin + ey * dy + 0.5 * dy * (1.0 + nodes_q[q]);
-                    double qval[4];
-                    func(x, y, qval);
-                    for (int v = 0; v < 4; ++v)
-                        fval[v * Nq * Nq + q * Nq + p] = qval[v];
-                }
-            }
-
-            for (int v = 0; v < 4; ++v) {
-                for (int q = 0; q < Nq; ++q) {
-                    for (int k = 0; k < Np1; ++k) {
-                        double s = 0.0;
-                        for (int p = 0; p < Nq; ++p)
-                            s += weights_q[p] * Phi[p * Np1 + k] * fval[v * Nq * Nq + q * Nq + p];
-                        temp[q * Np1 + k] = s;
+    for (int ez = 0; ez < Nz; ++ez) {
+        for (int ey = 0; ey < Ny; ++ey) {
+            for (int ex = 0; ex < Nx; ++ex) {
+                // Evaluate function at all Nq^3 quadrature points
+                for (int r = 0; r < Nq; ++r) {
+                    for (int q = 0; q < Nq; ++q) {
+                        for (int p = 0; p < Nq; ++p) {
+                            double x = xmin + ex * dx + 0.5 * dx * (1.0 + nodes_q[p]);
+                            double y = ymin + ey * dy + 0.5 * dy * (1.0 + nodes_q[q]);
+                            double z = zmin + ez * dz + 0.5 * dz * (1.0 + nodes_q[r]);
+                            double qval[5];
+                            func(x, y, z, qval);
+                            for (int v = 0; v < 5; ++v)
+                                fval[v * Nq3 + r * Nq2 + q * Nq + p] = qval[v];
+                        }
                     }
                 }
 
-                for (int l = 0; l < Np1; ++l) {
-                    for (int k = 0; k < Np1; ++k) {
-                        double s = 0.0;
-                        for (int q = 0; q < Nq; ++q)
-                            s += weights_q[q] * Phi[q * Np1 + l] * temp[q * Np1 + k];
-                        Q[idx(ex, ey, v, l, k)] = s;
+                for (int v = 0; v < 5; ++v) {
+                    // Step 1: contract xi (p -> k)
+                    // temp1[r*Nq + q][k] = sum_p wq[p] * Phi[p*Np1+k] * fval[v][r][q][p]
+                    for (int rq = 0; rq < Nq2; ++rq) {
+                        for (int k = 0; k < Np1; ++k) {
+                            double s = 0.0;
+                            for (int p = 0; p < Nq; ++p)
+                                s += weights_q[p] * Phi[p * Np1 + k] * fval[v * Nq3 + rq * Nq + p];
+                            temp1[rq * Np1 + k] = s;
+                        }
+                    }
+
+                    // Step 2: contract eta (q -> l)
+                    // temp2[r][l*Np1+k] = sum_q wq[q] * Phi[q*Np1+l] * temp1[r*Nq+q][k]
+                    for (int r = 0; r < Nq; ++r) {
+                        for (int l = 0; l < Np1; ++l) {
+                            for (int k = 0; k < Np1; ++k) {
+                                double s = 0.0;
+                                for (int q = 0; q < Nq; ++q)
+                                    s += weights_q[q] * Phi[q * Np1 + l] * temp1[(r * Nq + q) * Np1 + k];
+                                temp2[r * Np2 + l * Np1 + k] = s;
+                            }
+                        }
+                    }
+
+                    // Step 3: contract zeta (r -> m)
+                    // Q[v][m][l][k] = sum_r wq[r] * Phi[r*Np1+m] * temp2[r][l*Np1+k]
+                    for (int m = 0; m < Np1; ++m) {
+                        for (int l = 0; l < Np1; ++l) {
+                            for (int k = 0; k < Np1; ++k) {
+                                double s = 0.0;
+                                for (int r = 0; r < Nq; ++r)
+                                    s += weights_q[r] * Phi[r * Np1 + m] * temp2[r * Np2 + l * Np1 + k];
+                                Q[idx(ex, ey, ez, v, m, l, k)] = s;
+                            }
+                        }
                     }
                 }
             }
@@ -154,27 +187,26 @@ void DGSolver::setInitialCondition(StateFunc func) {
 void DGSolver::computeRHS() {
     double sx = 2.0 / dx;
     double sy = 2.0 / dy;
+    double sz = 2.0 / dz;
 
     zeroK(totalDOF, o_RHS);
 
     timers.tick("volume");
-    volumeK(Nelements, sx, sy, o_Q, o_Phi, o_dPhi, o_wq, o_RHS);
+    volumeK(Nelements, sx, sy, sz, o_Q, o_Phi, o_dPhi, o_wq, o_RHS);
     timers.tock("volume");
 
     timers.tick("surface");
-    surfaceK(Nelements, Nx, Ny, sx, sy, o_Q, o_Phi, o_PhiL, o_PhiR, o_wq, o_RHS);
+    surfaceK(Nelements, Nx, Ny, Nz, sx, sy, sz, o_Q, o_Phi, o_PhiL, o_PhiR, o_wq, o_RHS);
     timers.tock("surface");
 }
 
 void DGSolver::timeStep(double dt) {
     // RK4 stages on device
-    // k1: RHS(Q), k1 = dt*RHS, Qtmp = Q + 0.5*k1
     computeRHS();
     timers.tick("rkUpdate");
     rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k1);
     timers.tock("rkUpdate");
 
-    // k2: RHS(Qtmp), k2 = dt*RHS, Qtmp = Q + 0.5*k2
     std::swap(o_Q, o_Qtmp);
     computeRHS();
     std::swap(o_Q, o_Qtmp);
@@ -182,7 +214,6 @@ void DGSolver::timeStep(double dt) {
     rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k2);
     timers.tock("rkUpdate");
 
-    // k3: RHS(Qtmp), k3 = dt*RHS, Qtmp = Q + k3
     std::swap(o_Q, o_Qtmp);
     computeRHS();
     std::swap(o_Q, o_Qtmp);
@@ -190,7 +221,6 @@ void DGSolver::timeStep(double dt) {
     rkStageK(totalDOF, dt, 1.0, o_Q, o_RHS, o_Qtmp, o_k3);
     timers.tock("rkUpdate");
 
-    // k4: RHS(Qtmp), k4 = dt*RHS
     std::swap(o_Q, o_Qtmp);
     computeRHS();
     std::swap(o_Q, o_Qtmp);
@@ -198,7 +228,6 @@ void DGSolver::timeStep(double dt) {
     rkStageK(totalDOF, dt, 0.0, o_Q, o_RHS, o_Qtmp, o_k4);
     timers.tock("rkUpdate");
 
-    // Final update: Q += (k1 + 2*k2 + 2*k3 + k4) / 6
     timers.tick("rkUpdate");
     rkFinalK(totalDOF, o_Q, o_k1, o_k2, o_k3, o_k4);
     timers.tock("rkUpdate");
@@ -209,7 +238,6 @@ double DGSolver::maxWavespeed() {
     maxWavespeedK(Nelements, o_Q, o_Phi, o_elemMaxS);
     timers.tock("maxWavespeed");
 
-    // Copy per-element max wavespeeds to host and reduce
     std::vector<double> elemMaxS(Nelements);
     o_elemMaxS.copyTo(elemMaxS.data());
 
@@ -222,11 +250,11 @@ double DGSolver::maxWavespeed() {
 void DGSolver::run(double T, double CFL) {
     double t = 0.0;
     int step = 0;
-    double h = std::min(dx, dy);
+    double h = std::min({dx, dy, dz});
 
     while (t < T - 1e-14) {
         double S = maxWavespeed();
-        double dt = CFL * h / (S * (2.0 * P + 1.0));
+        double dt = CFL * h / (S * (2.0 * N + 1.0));
         if (t + dt > T) dt = T - t;
 
         timeStep(dt);
@@ -247,34 +275,59 @@ double DGSolver::computeL2Error(StateFunc exact, int var) {
     o_Q.copyTo(Q.data());
 
     double err2 = 0.0;
-    std::vector<double> temp(Nq * Np1);
+    std::vector<double> temp1(Nq * Np2);    // after zeta forward
+    std::vector<double> temp2(Nq2 * Np1);   // after eta forward
 
-    for (int ey = 0; ey < Ny; ++ey) {
-        for (int ex = 0; ex < Nx; ++ex) {
-            for (int q = 0; q < Nq; ++q) {
-                for (int k = 0; k < Np1; ++k) {
-                    double s = 0.0;
-                    for (int l = 0; l < Np1; ++l)
-                        s += Phi[q * Np1 + l] * Q[idx(ex, ey, var, l, k)];
-                    temp[q * Np1 + k] = s;
+    for (int ez = 0; ez < Nz; ++ez) {
+        for (int ey = 0; ey < Ny; ++ey) {
+            for (int ex = 0; ex < Nx; ++ex) {
+                // 3D forward transform for this variable: modal -> physical at Nq^3 points
+                // Step 1: contract zeta modes (m -> r)
+                // temp1[r][l*Np1+k] = sum_m Phi[r*Np1+m] * Q[var][m][l][k]
+                for (int r = 0; r < Nq; ++r) {
+                    for (int lk = 0; lk < Np2; ++lk) {
+                        int l = lk / Np1;
+                        int k = lk % Np1;
+                        double s = 0.0;
+                        for (int m = 0; m < Np1; ++m)
+                            s += Phi[r * Np1 + m] * Q[idx(ex, ey, ez, var, m, l, k)];
+                        temp1[r * Np2 + lk] = s;
+                    }
                 }
-            }
 
-            for (int q = 0; q < Nq; ++q) {
-                for (int p = 0; p < Nq; ++p) {
-                    double u_gl = 0.0;
-                    for (int k = 0; k < Np1; ++k)
-                        u_gl += Phi[p * Np1 + k] * temp[q * Np1 + k];
+                // Step 2: contract eta modes (l -> q)
+                // temp2[r*Nq+q][k] = sum_l Phi[q*Np1+l] * temp1[r][l*Np1+k]
+                for (int r = 0; r < Nq; ++r) {
+                    for (int q = 0; q < Nq; ++q) {
+                        for (int k = 0; k < Np1; ++k) {
+                            double s = 0.0;
+                            for (int l = 0; l < Np1; ++l)
+                                s += Phi[q * Np1 + l] * temp1[r * Np2 + l * Np1 + k];
+                            temp2[(r * Nq + q) * Np1 + k] = s;
+                        }
+                    }
+                }
 
-                    double x = xmin + ex * dx + 0.5 * dx * (1.0 + nodes_q[p]);
-                    double y = ymin + ey * dy + 0.5 * dy * (1.0 + nodes_q[q]);
+                // Step 3: contract xi modes (k -> p) and accumulate error
+                for (int r = 0; r < Nq; ++r) {
+                    for (int q = 0; q < Nq; ++q) {
+                        for (int p = 0; p < Nq; ++p) {
+                            double u_gl = 0.0;
+                            for (int k = 0; k < Np1; ++k)
+                                u_gl += Phi[p * Np1 + k] * temp2[(r * Nq + q) * Np1 + k];
 
-                    double q_exact[4];
-                    exact(x, y, q_exact);
-                    double diff = u_gl - q_exact[var];
+                            double x = xmin + ex * dx + 0.5 * dx * (1.0 + nodes_q[p]);
+                            double y = ymin + ey * dy + 0.5 * dy * (1.0 + nodes_q[q]);
+                            double z = zmin + ez * dz + 0.5 * dz * (1.0 + nodes_q[r]);
 
-                    double w = weights_q[p] * weights_q[q] * (dx * dy / 4.0);
-                    err2 += diff * diff * w;
+                            double q_exact[5];
+                            exact(x, y, z, q_exact);
+                            double diff = u_gl - q_exact[var];
+
+                            double w = weights_q[p] * weights_q[q] * weights_q[r] * (dx * dy * dz / 8.0);
+                            err2 += diff * diff * w;
+                        }
+                    }
                 }
             }
         }

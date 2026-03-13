@@ -1,8 +1,83 @@
+// ============================================================================
+// surfaceKernel.okl — DG surface integral in 3D (modal weak form)
+//
+// BACKGROUND:
+// In DG, integration by parts produces a boundary (surface) term at every
+// element face.  Because the solution is discontinuous across faces, we
+// replace the flux with a numerical flux F*(qL, qR, n) — here the Roe
+// approximate Riemann solver.
+//
+// The surface integral contributes to the RHS of each modal DOF:
+//
+//   RHS[v][m][l][k] -= (2/dx) * PhiR[k] *
+//       integral_face  F*(qL, qR, n) * phi_l(eta) * phi_m(zeta)  dA
+//
+// (shown here for the right x-face; the specific basis function evaluated
+//  at the boundary depends on which face we're on.)
+//
+// For the right face (xi=+1, normal = +x):
+//   - The xi-direction basis collapses to PhiR[k] = phi_k(+1)
+//   - The face is 2D, parametrized by (eta, zeta), with Nq^2 quad points
+//   - The face integral is evaluated by 2D GL quadrature
+//
+// ALGORITHM (per face, e.g. right x-face):
+//
+// Phase 1 — Reconstruct face states (Nq^2 threads, one per face quad point):
+//   For each face quadrature point (fp, fq):
+//     1. Evaluate the boundary basis: c[m][l] = sum_k PhiR[k] * Q[v][m][l][k]
+//        This contracts the xi modes using the boundary value phi_k(+1).
+//     2. Contract remaining modes against face quad points:
+//        tmp[m] = sum_l Phi(eta_fp, l) * c[m][l]
+//        qLoc[v] = sum_m Phi(zeta_fq, m) * tmp[m]
+//     3. Do the same for the neighbor element (using PhiL at its xi=-1 boundary).
+//     4. Call the Roe solver: F*(qLoc, qNbr, nx, ny, nz) -> numerical flux.
+//     5. Store numerical flux in shared memory.
+//
+// Phase 2 — Scatter to RHS (Np threads, one per modal DOF):
+//   Project the numerical flux onto the modal basis via 2D quadrature over
+//   the face, then multiply by the boundary basis value:
+//     f0 = sum_fp w_fp * Phi(eta_fp, l) * nflux[v][fq][fp]
+//     f1 = sum_fq w_fq * Phi(zeta_fq, m) * f0
+//     RHS[v][m][l][k] -= sx * PhiR[k] * f1
+//
+// FACES:
+//   A hex element has 6 faces.  Each face block follows the same pattern but
+//   varies in which direction gets the boundary evaluation (PhiL/PhiR) and
+//   which two directions are the face tangents (quadrature directions).
+//
+//   Face     | Normal   | Boundary eval  | Face tangent quad
+//   ---------+----------+----------------+------------------
+//   Right    | (+1,0,0) | PhiR on xi (k) | (eta, zeta) = (fp, fq)
+//   Left     | (-1,0,0) | PhiL on xi (k) | (eta, zeta) = (fp, fq)
+//   Top      | (0,+1,0) | PhiR on eta(l) | (xi, zeta)  = (fp, fq)
+//   Bottom   | (0,-1,0) | PhiL on eta(l) | (xi, zeta)  = (fp, fq)
+//   Front    | (0,0,+1) | PhiR on zeta(m)| (xi, eta)   = (fp, fq)
+//   Back     | (0,0,-1) | PhiL on zeta(m)| (xi, eta)   = (fp, fq)
+//
+// SIGN CONVENTION:
+//   The sign follows from integration by parts.  The outward normal at
+//   xi=+1 is +x, so the right face subtracts (it's the boundary term from
+//   the volume integral that was integrated by parts).  The left face adds
+//   because the outward normal at xi=-1 is -x, giving a double negative.
+//
+// PERIODIC BOUNDARIES:
+//   Neighbor indices wrap with modular arithmetic (e.g., (ex+1) % Nx) to
+//   implement periodic boundary conditions.
+//
+// SHARED MEMORY:
+//   s_nflux[5 * Nq^2]: stores the numerical flux at all face quadrature
+//   points, reused across the 6 faces (each face block is independent).
+//
+// PARALLELISM:
+//   p_surfBlock = max(Nq^2, Np) threads per block.  Phase 1 needs Nq^2
+//   threads, Phase 2 needs Np threads; surfBlock covers both.
+// ============================================================================
+
 #include "eulerHelpers.h"
 
 @kernel void surfaceKernel(const int Nelements,
-                           const int Nx, const int Ny,
-                           const double sx, const double sy,
+                           const int Nx, const int Ny, const int Nz,
+                           const double sx, const double sy, const double sz,
                            @restrict const double *Q,
                            @restrict const double *Phi,
                            @restrict const double *PhiL,
@@ -12,203 +87,467 @@
 
   for (int e = 0; e < Nelements; ++e; @outer) {
 
-    @shared double s_nflux[p_Nfields * p_Nq];
+    // Numerical flux at each face quadrature point, reused per face.
+    @shared double s_nflux[p_Nfields * p_Nq2];
 
-    // Element coordinates
+    // Recover (ex, ey, ez) from flat element index.
+    // Element ordering: e = ez * Nx*Ny + ey * Nx + ex
     const int ex = e % Nx;
-    const int ey = e / Nx;
+    const int ey = (e / Nx) % Ny;
+    const int ez = e / (Nx * Ny);
 
-    // ---- Right face (xi = +1, normal = (+1, 0)) ----
+    // ==================================================================
+    // Right face (xi = +1, outward normal = (+1, 0, 0))
+    //
+    // Local element evaluates its solution at xi = +1 using PhiR[k].
+    // Neighbor is the element to the right: ex_R = (ex+1) % Nx.
+    // Neighbor evaluates at xi = -1 (its left boundary) using PhiL[k].
+    // The face is parametrized by (eta, zeta) with Nq^2 quadrature points.
+    // ==================================================================
     {
-      const int ex_R = (ex + 1) % Nx;
-      const int elem_R = ey * Nx + ex_R;
+      const int ex_R = (ex + 1) % Nx;  // periodic wrap
+      const int elem_R = ez * Nx * Ny + ey * Nx + ex_R;
 
+      // Phase 1: Reconstruct face states and compute numerical flux
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Nq) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;   // zeta face quadrature index
+          const int fp = n % p_Nq;   // eta face quadrature index
+
           double qLoc[p_Nfields], qNbr[p_Nfields];
           for (int v = 0; v < p_Nfields; ++v) {
-            double cL = 0.0;
-            for (int l = 0; l < p_Np1; ++l) {
-              double s = 0.0;
-              for (int k = 0; k < p_Np1; ++k)
-                s += PhiR[k] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cL += Phi[n * p_Np1 + l] * s;
+            // Reconstruct local state at xi=+1, (eta_fp, zeta_fq):
+            //   Step 1: c[l] = sum_k PhiR[k] * Q[v][m][l][k]  (eval xi at +1)
+            //   Step 2: tmp  = sum_l Phi(eta_fp, l) * c[l]     (eval eta)
+            //   Step 3: val  = sum_m Phi(zeta_fq, m) * tmp     (eval zeta)
+            double val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int l = 0; l < p_Np1; ++l) {
+                double c = 0.0;
+                for (int k = 0; k < p_Np1; ++k)
+                  c += PhiR[k] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + l] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qLoc[v] = cL;
+            qLoc[v] = val;
 
-            double cR = 0.0;
-            for (int l = 0; l < p_Np1; ++l) {
-              double s = 0.0;
-              for (int k = 0; k < p_Np1; ++k)
-                s += PhiL[k] * Q[elem_R * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cR += Phi[n * p_Np1 + l] * s;
+            // Reconstruct neighbor state at xi=-1 (its left boundary)
+            val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int l = 0; l < p_Np1; ++l) {
+                double c = 0.0;
+                for (int k = 0; k < p_Np1; ++k)
+                  c += PhiL[k] * Q[elem_R * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + l] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qNbr[v] = cR;
+            qNbr[v] = val;
           }
 
+          // Solve the Riemann problem at this face quadrature point
           double nf[p_Nfields];
-          roeFluxDevice(qLoc, qNbr, 1.0, 0.0, nf);
+          roeFluxDevice(qLoc, qNbr, 1.0, 0.0, 0.0, nf);
           for (int v = 0; v < p_Nfields; ++v)
-            s_nflux[v * p_Nq + n] = nf[v];
+            s_nflux[v * p_Nq2 + n] = nf[v];
         }
       }
 
+      // Phase 2: Project numerical flux onto modal basis and scatter to RHS
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Np2) {
-          const int l = n / p_Np1;
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
           const int k = n % p_Np1;
           for (int v = 0; v < p_Nfields; ++v) {
-            double fp = 0.0;
-            for (int q = 0; q < p_Nq; ++q)
-              fp += wq[q] * Phi[q * p_Np1 + l] * s_nflux[v * p_Nq + q];
-            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] -= sx * PhiR[k] * fp;
+            // 2D quadrature over the face: project nflux onto phi_l(eta) * phi_m(zeta)
+            //   f0 = sum_fp w_fp * Phi(eta_fp, l) * nflux[fq][fp]
+            //   f1 = sum_fq w_fq * Phi(zeta_fq, m) * f0
+            double f1 = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double f0 = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp)
+                f0 += wq[fp] * Phi[fp * p_Np1 + l] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+              f1 += wq[fq] * Phi[fq * p_Np1 + m] * f0;
+            }
+            // Subtract: outward normal at xi=+1 means this face term is subtracted.
+            // PhiR[k] = phi_k(+1) is the boundary value of the xi test function.
+            RHS[e * p_Nfields * p_Np + v * p_Np + n] -= sx * PhiR[k] * f1;
           }
         }
       }
     }
 
-    // ---- Left face (xi = -1, normal = (-1, 0)) ----
+    // ==================================================================
+    // Left face (xi = -1, outward normal = (-1, 0, 0))
+    //
+    // Same structure as right face but:
+    //   - Local element evaluates at xi=-1 using PhiL[k]
+    //   - Neighbor is to the left: ex_L = (ex-1+Nx) % Nx, evaluated at xi=+1
+    //   - We compute F*(qNbr, qLoc, +1,0,0) because the interface normal
+    //     points from the left neighbor toward us (+x direction), and we
+    //     flip the sign contribution (+=) because our outward normal is -x.
+    // ==================================================================
     {
       const int ex_L = (ex - 1 + Nx) % Nx;
-      const int elem_L = ey * Nx + ex_L;
+      const int elem_L = ez * Nx * Ny + ey * Nx + ex_L;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Nq) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;
+          const int fp = n % p_Nq;
+
           double qLoc[p_Nfields], qNbr[p_Nfields];
           for (int v = 0; v < p_Nfields; ++v) {
-            double cL = 0.0;
-            for (int l = 0; l < p_Np1; ++l) {
-              double s = 0.0;
-              for (int k = 0; k < p_Np1; ++k)
-                s += PhiL[k] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cL += Phi[n * p_Np1 + l] * s;
+            // Local state at xi=-1
+            double val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int l = 0; l < p_Np1; ++l) {
+                double c = 0.0;
+                for (int k = 0; k < p_Np1; ++k)
+                  c += PhiL[k] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + l] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qLoc[v] = cL;
+            qLoc[v] = val;
 
-            double cR = 0.0;
-            for (int l = 0; l < p_Np1; ++l) {
-              double s = 0.0;
-              for (int k = 0; k < p_Np1; ++k)
-                s += PhiR[k] * Q[elem_L * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cR += Phi[n * p_Np1 + l] * s;
+            // Neighbor state at xi=+1 (left neighbor's right boundary)
+            val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int l = 0; l < p_Np1; ++l) {
+                double c = 0.0;
+                for (int k = 0; k < p_Np1; ++k)
+                  c += PhiR[k] * Q[elem_L * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + l] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qNbr[v] = cR;
+            qNbr[v] = val;
           }
 
+          // Roe flux with normal (+1,0,0): the shared face normal points
+          // from left-neighbor toward us.  We pass (qNbr=left, qLoc=right).
           double nf[p_Nfields];
-          roeFluxDevice(qNbr, qLoc, 1.0, 0.0, nf);
+          roeFluxDevice(qNbr, qLoc, 1.0, 0.0, 0.0, nf);
           for (int v = 0; v < p_Nfields; ++v)
-            s_nflux[v * p_Nq + n] = nf[v];
+            s_nflux[v * p_Nq2 + n] = nf[v];
         }
       }
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Np2) {
-          const int l = n / p_Np1;
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
           const int k = n % p_Np1;
           for (int v = 0; v < p_Nfields; ++v) {
-            double fp = 0.0;
-            for (int q = 0; q < p_Nq; ++q)
-              fp += wq[q] * Phi[q * p_Np1 + l] * s_nflux[v * p_Nq + q];
-            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sx * PhiL[k] * fp;
+            double f1 = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double f0 = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp)
+                f0 += wq[fp] * Phi[fp * p_Np1 + l] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+              f1 += wq[fq] * Phi[fq * p_Np1 + m] * f0;
+            }
+            // Add: our outward normal is -x, combined with the interface
+            // flux computed with +x normal, gives a sign flip -> +=
+            RHS[e * p_Nfields * p_Np + v * p_Np + n] += sx * PhiL[k] * f1;
           }
         }
       }
     }
 
-    // ---- Top face (eta = +1, normal = (0, +1)) ----
+    // ==================================================================
+    // Top face (eta = +1, outward normal = (0, +1, 0))
+    //
+    // Boundary evaluation is on eta (l-modes) using PhiR[l].
+    // Face tangent directions are (xi, zeta) -> quad indices (fp, fq).
+    // Neighbor is the element above: ey_T = (ey+1) % Ny.
+    // ==================================================================
     {
       const int ey_T = (ey + 1) % Ny;
-      const int elem_T = ey_T * Nx + ex;
+      const int elem_T = ez * Nx * Ny + ey_T * Nx + ex;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Nq) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;   // zeta quad
+          const int fp = n % p_Nq;   // xi quad
+
           double qLoc[p_Nfields], qNbr[p_Nfields];
           for (int v = 0; v < p_Nfields; ++v) {
-            double cL = 0.0;
-            for (int k = 0; k < p_Np1; ++k) {
-              double s = 0.0;
-              for (int l = 0; l < p_Np1; ++l)
-                s += PhiR[l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cL += Phi[n * p_Np1 + k] * s;
+            // Local at eta=+1: boundary eval on l (PhiR), quad on k (xi) and m (zeta)
+            double val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int l = 0; l < p_Np1; ++l)
+                  c += PhiR[l] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qLoc[v] = cL;
+            qLoc[v] = val;
 
-            double cR = 0.0;
-            for (int k = 0; k < p_Np1; ++k) {
-              double s = 0.0;
-              for (int l = 0; l < p_Np1; ++l)
-                s += PhiL[l] * Q[elem_T * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cR += Phi[n * p_Np1 + k] * s;
+            // Neighbor at eta=-1
+            val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int l = 0; l < p_Np1; ++l)
+                  c += PhiL[l] * Q[elem_T * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qNbr[v] = cR;
+            qNbr[v] = val;
           }
 
           double nf[p_Nfields];
-          roeFluxDevice(qLoc, qNbr, 0.0, 1.0, nf);
+          roeFluxDevice(qLoc, qNbr, 0.0, 1.0, 0.0, nf);
           for (int v = 0; v < p_Nfields; ++v)
-            s_nflux[v * p_Nq + n] = nf[v];
+            s_nflux[v * p_Nq2 + n] = nf[v];
         }
       }
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Np2) {
-          const int l = n / p_Np1;
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
           const int k = n % p_Np1;
           for (int v = 0; v < p_Nfields; ++v) {
-            double fp = 0.0;
-            for (int p = 0; p < p_Nq; ++p)
-              fp += wq[p] * Phi[p * p_Np1 + k] * s_nflux[v * p_Nq + p];
-            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] -= sy * PhiR[l] * fp;
+            // Face tangent quad over (xi, zeta): project onto phi_k(xi) * phi_m(zeta)
+            double f1 = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double f0 = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp)
+                f0 += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+              f1 += wq[fq] * Phi[fq * p_Np1 + m] * f0;
+            }
+            // PhiR[l] is the eta boundary value; subtract for outward +y normal
+            RHS[e * p_Nfields * p_Np + v * p_Np + n] -= sy * PhiR[l] * f1;
           }
         }
       }
     }
 
-    // ---- Bottom face (eta = -1, normal = (0, -1)) ----
+    // ==================================================================
+    // Bottom face (eta = -1, outward normal = (0, -1, 0))
+    // ==================================================================
     {
       const int ey_B = (ey - 1 + Ny) % Ny;
-      const int elem_B = ey_B * Nx + ex;
+      const int elem_B = ez * Nx * Ny + ey_B * Nx + ex;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Nq) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;
+          const int fp = n % p_Nq;
+
           double qLoc[p_Nfields], qNbr[p_Nfields];
           for (int v = 0; v < p_Nfields; ++v) {
-            double cL = 0.0;
-            for (int k = 0; k < p_Np1; ++k) {
-              double s = 0.0;
-              for (int l = 0; l < p_Np1; ++l)
-                s += PhiL[l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cL += Phi[n * p_Np1 + k] * s;
+            // Local at eta=-1
+            double val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int l = 0; l < p_Np1; ++l)
+                  c += PhiL[l] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qLoc[v] = cL;
+            qLoc[v] = val;
 
-            double cR = 0.0;
-            for (int k = 0; k < p_Np1; ++k) {
-              double s = 0.0;
-              for (int l = 0; l < p_Np1; ++l)
-                s += PhiR[l] * Q[elem_B * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-              cR += Phi[n * p_Np1 + k] * s;
+            // Neighbor at eta=+1 (bottom neighbor's top boundary)
+            val = 0.0;
+            for (int m = 0; m < p_Np1; ++m) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int l = 0; l < p_Np1; ++l)
+                  c += PhiR[l] * Q[elem_B * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + m] * tmp;
             }
-            qNbr[v] = cR;
+            qNbr[v] = val;
           }
 
+          // Interface normal is +y (from bottom neighbor toward us)
           double nf[p_Nfields];
-          roeFluxDevice(qNbr, qLoc, 0.0, 1.0, nf);
+          roeFluxDevice(qNbr, qLoc, 0.0, 1.0, 0.0, nf);
           for (int v = 0; v < p_Nfields; ++v)
-            s_nflux[v * p_Nq + n] = nf[v];
+            s_nflux[v * p_Nq2 + n] = nf[v];
         }
       }
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
-        if (n < p_Np2) {
-          const int l = n / p_Np1;
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
           const int k = n % p_Np1;
           for (int v = 0; v < p_Nfields; ++v) {
-            double fp = 0.0;
-            for (int p = 0; p < p_Nq; ++p)
-              fp += wq[p] * Phi[p * p_Np1 + k] * s_nflux[v * p_Nq + p];
-            RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sy * PhiL[l] * fp;
+            double f1 = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double f0 = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp)
+                f0 += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+              f1 += wq[fq] * Phi[fq * p_Np1 + m] * f0;
+            }
+            // Add: our outward normal is -y, sign flip -> +=
+            RHS[e * p_Nfields * p_Np + v * p_Np + n] += sy * PhiL[l] * f1;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Front face (zeta = +1, outward normal = (0, 0, +1))
+    //
+    // Boundary evaluation is on zeta (m-modes) using PhiR[m].
+    // Face tangent directions are (xi, eta) -> quad indices (fp, fq).
+    // Neighbor is the element in front: ez_F = (ez+1) % Nz.
+    // ==================================================================
+    {
+      const int ez_F = (ez + 1) % Nz;
+      const int elem_F = ez_F * Nx * Ny + ey * Nx + ex;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;   // eta quad
+          const int fp = n % p_Nq;   // xi quad
+
+          double qLoc[p_Nfields], qNbr[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            // Local at zeta=+1: boundary eval on m (PhiR), quad on k (xi) and l (eta)
+            double val = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int m = 0; m < p_Np1; ++m)
+                  c += PhiR[m] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + l] * tmp;
+            }
+            qLoc[v] = val;
+
+            // Neighbor at zeta=-1
+            val = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int m = 0; m < p_Np1; ++m)
+                  c += PhiL[m] * Q[elem_F * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + l] * tmp;
+            }
+            qNbr[v] = val;
+          }
+
+          double nf[p_Nfields];
+          roeFluxDevice(qLoc, qNbr, 0.0, 0.0, 1.0, nf);
+          for (int v = 0; v < p_Nfields; ++v)
+            s_nflux[v * p_Nq2 + n] = nf[v];
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+          for (int v = 0; v < p_Nfields; ++v) {
+            // Face tangent quad over (xi, eta): project onto phi_k(xi) * phi_l(eta)
+            double f1 = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double f0 = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp)
+                f0 += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+              f1 += wq[fq] * Phi[fq * p_Np1 + l] * f0;
+            }
+            // PhiR[m] is the zeta boundary value; subtract for outward +z normal
+            RHS[e * p_Nfields * p_Np + v * p_Np + n] -= sz * PhiR[m] * f1;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Back face (zeta = -1, outward normal = (0, 0, -1))
+    // ==================================================================
+    {
+      const int ez_B = (ez - 1 + Nz) % Nz;
+      const int elem_B = ez_B * Nx * Ny + ey * Nx + ex;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;
+          const int fp = n % p_Nq;
+
+          double qLoc[p_Nfields], qNbr[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            // Local at zeta=-1
+            double val = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int m = 0; m < p_Np1; ++m)
+                  c += PhiL[m] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + l] * tmp;
+            }
+            qLoc[v] = val;
+
+            // Neighbor at zeta=+1 (back neighbor's front boundary)
+            val = 0.0;
+            for (int l = 0; l < p_Np1; ++l) {
+              double tmp = 0.0;
+              for (int k = 0; k < p_Np1; ++k) {
+                double c = 0.0;
+                for (int m = 0; m < p_Np1; ++m)
+                  c += PhiR[m] * Q[elem_B * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+                tmp += Phi[fp * p_Np1 + k] * c;
+              }
+              val += Phi[fq * p_Np1 + l] * tmp;
+            }
+            qNbr[v] = val;
+          }
+
+          // Interface normal is +z (from back neighbor toward us)
+          double nf[p_Nfields];
+          roeFluxDevice(qNbr, qLoc, 0.0, 0.0, 1.0, nf);
+          for (int v = 0; v < p_Nfields; ++v)
+            s_nflux[v * p_Nq2 + n] = nf[v];
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f1 = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double f0 = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp)
+                f0 += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+              f1 += wq[fq] * Phi[fq * p_Np1 + l] * f0;
+            }
+            // Add: our outward normal is -z, sign flip -> +=
+            RHS[e * p_Nfields * p_Np + v * p_Np + n] += sz * PhiL[m] * f1;
           }
         }
       }

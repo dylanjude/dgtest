@@ -1,7 +1,66 @@
+// ============================================================================
+// volumeKernel.okl — DG volume integral in 3D (modal weak form)
+//
+// BACKGROUND:
+// In DG, the solution in each element is represented as a sum of basis
+// functions (here: tensor-product orthonormal Legendre polynomials):
+//
+//   u(xi,eta,zeta) = sum_{m,l,k} Q[m][l][k] * phi_k(xi) * phi_l(eta) * phi_m(zeta)
+//
+// where (xi, eta, zeta) are reference coordinates in [-1,1]^3 and Q are the
+// modal coefficients.  Because the basis is orthonormal, the mass matrix is
+// the identity — no mass matrix inversion is needed.
+//
+// The DG weak form of  dU/dt + div(F) = 0  involves the volume integral:
+//
+//   RHS[m][l][k] += integral_Omega  (dF/dx * phi_k' * phi_l * phi_m
+//                                  + dG/dy * phi_k * phi_l' * phi_m
+//                                  + dH/dz * phi_k * phi_l * phi_m') dOmega
+//
+// We evaluate this using Gauss-Legendre (GL) quadrature, which turns the
+// integrals into weighted sums over Nq^3 quadrature points.
+//
+// ALGORITHM:
+// The computation has two phases:
+//
+// Phase 1 — Forward transform (modal -> physical) + flux evaluation:
+//   For each quadrature point (p,q,r), reconstruct u from modes using
+//   three nested 1D contractions, then evaluate the Euler fluxes F,G,H.
+//
+// Phase 2 — Backward transform (physical -> modal):
+//   Project the fluxes back onto the modal basis, applying the derivative
+//   operator in the appropriate direction for each flux component.
+//   This is a 3D tensor-product quadrature:
+//
+//   For the x-flux contribution:
+//     RHS[v][m][l][k] += (2/dx) * sum_{r,q,p} w_r*w_q*w_p
+//                          * phi_m(zeta_r) * phi_l(eta_q) * phi_k'(xi_p)
+//                          * Fx[v](xi_p, eta_q, zeta_r)
+//
+//   Note: dPhi (derivative of basis) appears in the xi-sum for x-flux,
+//   in the eta-sum for y-flux, and in the zeta-sum for z-flux.
+//
+// PARALLELISM:
+//   @outer loop = one GPU thread block per element
+//   @inner loop = Nq^3 threads per block
+//   Phase 1 uses all Nq^3 threads (one per quadrature point)
+//   Phase 2 uses only Np = (N+1)^3 threads (one per modal DOF, since Np < Nq^3)
+//
+// SHARED MEMORY:
+//   s_Q:  modal coefficients for this element (5 * Np doubles)
+//   s_Fx, s_Fy, s_Fz: Euler fluxes at quadrature points (5 * Nq^3 doubles each)
+//
+// SCALING FACTORS:
+//   sx = 2/dx, sy = 2/dy, sz = 2/dz come from the Jacobian of the
+//   reference-to-physical coordinate mapping.  Each element is an
+//   axis-aligned box of size dx * dy * dz, so the mapping is affine:
+//     x = x_center + (dx/2)*xi,  dx/dxi = dx/2,  dxi/dx = 2/dx = sx
+// ============================================================================
+
 #include "eulerHelpers.h"
 
 @kernel void volumeKernel(const int Nelements,
-                          const double sx, const double sy,
+                          const double sx, const double sy, const double sz,
                           @restrict const double *Q,
                           @restrict const double *Phi,
                           @restrict const double *dPhi,
@@ -10,80 +69,161 @@
 
   for (int e = 0; e < Nelements; ++e; @outer) {
 
-    @shared double s_Q[p_Nfields * p_Np2];
-    @shared double s_Fx[p_Nfields * p_Nq2];
-    @shared double s_Gy[p_Nfields * p_Nq2];
+    // Shared memory arrays, visible to all threads in this element's block.
+    // s_Q holds the modal coefficients; s_Fx/Fy/Fz hold the physical fluxes
+    // at each quadrature point after Phase 1.
+    @shared double s_Q[p_Nfields * p_Np];
+    @shared double s_Fx[p_Nfields * p_Nq3];
+    @shared double s_Fy[p_Nfields * p_Nq3];
+    @shared double s_Fz[p_Nfields * p_Nq3];
 
-    // Load modal coefficients into shared memory
-    for (int n = 0; n < p_Nq2; ++n; @inner) {
-      if (n < p_Nfields * p_Np2) {
-        s_Q[n] = Q[e * p_Nfields * p_Np2 + n];
+    // ---- Load modal coefficients into shared memory ----
+    // We need 5*Np values but only have Nq3 threads, so each thread may
+    // need to load more than one value.  A strided loop handles any ratio.
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Np) {
+        s_Q[i] = Q[e * p_Nfields * p_Np + i];
+        i += p_Nq3;
       }
     }
 
-    // Load rest if Nfields*Np2 > Nq2
-    for (int n = 0; n < p_Nq2; ++n; @inner) {
-      const int offset = p_Nq2;
-      if (offset + n < p_Nfields * p_Np2) {
-        s_Q[offset + n] = Q[e * p_Nfields * p_Np2 + offset + n];
-      }
-    }
+    // ================================================================
+    // Phase 1: Forward transform + flux evaluation
+    //
+    // Each thread handles one quadrature point (xi_p, eta_q, zeta_r).
+    // It reconstructs u(xi_p, eta_q, zeta_r) from the modal coefficients
+    // using three nested 1D contractions (tensor-product structure):
+    //
+    //   t1 = sum_m Phi(zeta_r, m) * Q[v][m][l][k]    (contract zeta modes)
+    //   t2 = sum_l Phi(eta_q, l) * t1                 (contract eta modes)
+    //   u  = sum_k Phi(xi_p, k) * t2                  (contract xi modes)
+    //
+    // The key insight: because the 3D basis is a tensor product of 1D bases,
+    // a 3D evaluation that would naively cost O(Np1^3) per point can be done
+    // as three O(Np1) contractions.  The total cost per point is O(3*Np1^2)
+    // instead of O(Np1^3).  However, in this implementation the loops are
+    // fully nested giving O(Np1^3) per point — a factored version would be
+    // more efficient but requires more shared memory.
+    // ================================================================
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      // Map flat thread index to 3D quadrature indices
+      const int r = n / (p_Nq * p_Nq);       // zeta quadrature index
+      const int q = (n / p_Nq) % p_Nq;       // eta quadrature index
+      const int p = n % p_Nq;                 // xi quadrature index
 
-    // Forward transform + flux evaluation
-    for (int n = 0; n < p_Nq2; ++n; @inner) {
-      const int q = n / p_Nq;  // eta quad index
-      const int p = n % p_Nq;  // xi quad index
-
-      // Forward transform: modal -> physical
+      // Reconstruct all 5 conserved variables at this quadrature point
       double uph[p_Nfields];
       for (int v = 0; v < p_Nfields; ++v) {
-        double temp[p_Np1];
-        // Step 1: contract eta modes -> temp[k]
+        // Three nested contractions: zeta -> eta -> xi
+        // We fuse the zeta and eta contractions and store intermediate
+        // results in registers (temp2[k]) to avoid shared memory.
+        double temp2[p_Np1];
         for (int k = 0; k < p_Np1; ++k) {
-          double s = 0.0;
-          for (int l = 0; l < p_Np1; ++l)
-            s += Phi[q * p_Np1 + l] * s_Q[v * p_Np2 + l * p_Np1 + k];
-          temp[k] = s;
+          double t2 = 0.0;
+          for (int l = 0; l < p_Np1; ++l) {
+            // Inner contraction: sum over zeta modes (m)
+            double t1 = 0.0;
+            for (int m = 0; m < p_Np1; ++m)
+              t1 += Phi[r * p_Np1 + m] * s_Q[v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            // Accumulate eta contraction
+            t2 += Phi[q * p_Np1 + l] * t1;
+          }
+          temp2[k] = t2;
         }
-        // Step 2: contract xi modes
+        // Final contraction over xi modes (k)
         double s = 0.0;
         for (int k = 0; k < p_Np1; ++k)
-          s += Phi[p * p_Np1 + k] * temp[k];
+          s += Phi[p * p_Np1 + k] * temp2[k];
         uph[v] = s;
       }
 
-      // Evaluate Euler fluxes
-      double fx[p_Nfields], fy[p_Nfields];
-      eulerFlux(uph, fx, fy);
+      // Evaluate the three Euler flux vectors F(u), G(u), H(u) at this point
+      double fx[p_Nfields], fy[p_Nfields], fz[p_Nfields];
+      eulerFlux(uph, fx, fy, fz);
 
+      // Store fluxes to shared memory for Phase 2
       for (int v = 0; v < p_Nfields; ++v) {
-        s_Fx[v * p_Nq2 + n] = fx[v];
-        s_Gy[v * p_Nq2 + n] = fy[v];
+        s_Fx[v * p_Nq3 + n] = fx[v];
+        s_Fy[v * p_Nq3 + n] = fy[v];
+        s_Fz[v * p_Nq3 + n] = fz[v];
       }
     }
 
-    // Backward transform: accumulate into RHS
-    for (int n = 0; n < p_Nq2; ++n; @inner) {
-      if (n < p_Np2) {
-        const int l = n / p_Np1;
-        const int k = n % p_Np1;
+    // ================================================================
+    // Phase 2: Backward transform (quadrature-weighted projection)
+    //
+    // Each thread handles one modal DOF (k, l, m).  It computes the
+    // volume integral contribution to RHS[v][m][l][k] by contracting
+    // the fluxes against the basis functions with GL quadrature weights.
+    //
+    // For x-flux (dF/dx contribution):
+    //   Ax(r,q)   = sum_p w_p * dPhi(xi_p, k)  * Fx(p,q,r)   <- xi derivative
+    //   Bx(r)     = sum_q w_q *  Phi(eta_q, l)  * Ax(r,q)     <- eta test
+    //   vol_x     = sum_r w_r *  Phi(zeta_r, m) * Bx(r)       <- zeta test
+    //
+    // For y-flux (dG/dy contribution):
+    //   Ay(r,q)   = sum_p w_p *  Phi(xi_p, k)  * Fy(p,q,r)   <- xi test
+    //   By(r)     = sum_q w_q * dPhi(eta_q, l)  * Ay(r,q)     <- eta derivative
+    //   vol_y     = sum_r w_r *  Phi(zeta_r, m) * By(r)       <- zeta test
+    //
+    // For z-flux (dH/dz contribution):
+    //   Az(r,q)   = sum_p w_p *  Phi(xi_p, k)  * Fz(p,q,r)   <- xi test
+    //   Bz(r)     = sum_q w_q *  Phi(eta_q, l)  * Az(r,q)     <- eta test
+    //   vol_z     = sum_r w_r * dPhi(zeta_r, m) * Bz(r)       <- zeta derivative
+    //
+    // Notice the pattern: dPhi appears exactly once in each flux direction
+    // — in the direction of that flux's spatial derivative.
+    //
+    // Only Np of the Nq^3 threads do work here (the rest idle with the guard).
+    // ================================================================
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      if (n < p_Np) {
+        // Map flat modal index to 3D mode indices
+        const int m = n / p_Np2;              // zeta mode index
+        const int l = (n / p_Np1) % p_Np1;   // eta mode index
+        const int k = n % p_Np1;             // xi mode index
 
         for (int v = 0; v < p_Nfields; ++v) {
           double vol_x = 0.0;
           double vol_y = 0.0;
+          double vol_z = 0.0;
 
-          for (int qq = 0; qq < p_Nq; ++qq) {
-            double Ax = 0.0;
-            double Ay = 0.0;
-            for (int pp = 0; pp < p_Nq; ++pp) {
-              Ax += wq[pp] * dPhi[pp * p_Np1 + k] * s_Fx[v * p_Nq2 + qq * p_Nq + pp];
-              Ay += wq[pp] * Phi[pp * p_Np1 + k] * s_Gy[v * p_Nq2 + qq * p_Nq + pp];
+          // Triple quadrature: outer loop over zeta quad points (rr)
+          for (int rr = 0; rr < p_Nq; ++rr) {
+            double Bx = 0.0, By = 0.0, Bz = 0.0;
+
+            // Middle loop over eta quad points (qq)
+            for (int qq = 0; qq < p_Nq; ++qq) {
+              double Ax = 0.0, Ay = 0.0, Az = 0.0;
+
+              // Inner loop over xi quad points (pp)
+              for (int pp = 0; pp < p_Nq; ++pp) {
+                const int idx = rr * p_Nq2 + qq * p_Nq + pp;
+                // x-flux uses dPhi in xi (derivative direction)
+                Ax += wq[pp] * dPhi[pp * p_Np1 + k] * s_Fx[v * p_Nq3 + idx];
+                // y-flux uses Phi in xi (test function, not derivative)
+                Ay += wq[pp] *  Phi[pp * p_Np1 + k] * s_Fy[v * p_Nq3 + idx];
+                // z-flux uses Phi in xi (test function)
+                Az += wq[pp] *  Phi[pp * p_Np1 + k] * s_Fz[v * p_Nq3 + idx];
+              }
+              // x-flux uses Phi in eta (test function)
+              Bx += wq[qq] *  Phi[qq * p_Np1 + l] * Ax;
+              // y-flux uses dPhi in eta (derivative direction)
+              By += wq[qq] * dPhi[qq * p_Np1 + l] * Ay;
+              // z-flux uses Phi in eta (test function)
+              Bz += wq[qq] *  Phi[qq * p_Np1 + l] * Az;
             }
-            vol_x += wq[qq] * Phi[qq * p_Np1 + l] * Ax;
-            vol_y += wq[qq] * dPhi[qq * p_Np1 + l] * Ay;
+            // x-flux uses Phi in zeta (test function)
+            vol_x += wq[rr] *  Phi[rr * p_Np1 + m] * Bx;
+            // y-flux uses Phi in zeta (test function)
+            vol_y += wq[rr] *  Phi[rr * p_Np1 + m] * By;
+            // z-flux uses dPhi in zeta (derivative direction)
+            vol_z += wq[rr] * dPhi[rr * p_Np1 + m] * Bz;
           }
 
-          RHS[e * p_Nfields * p_Np2 + v * p_Np2 + n] += sx * vol_x + sy * vol_y;
+          // Accumulate into RHS, scaled by the Jacobian factors sx=2/dx, etc.
+          RHS[e * p_Nfields * p_Np + v * p_Np + n] += sx * vol_x + sy * vol_y + sz * vol_z;
         }
       }
     }

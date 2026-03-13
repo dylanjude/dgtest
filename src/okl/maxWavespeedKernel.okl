@@ -1,3 +1,26 @@
+// ============================================================================
+// maxWavespeedKernel.okl — Compute maximum wavespeed per element
+//
+// The CFL condition for explicit time stepping requires the maximum
+// wavespeed across the domain.  For the Euler equations, the local
+// wavespeed at a point is:
+//
+//   S = |u| + |v| + |w| + a
+//
+// where a = sqrt(gamma * p / rho) is the sound speed.  This is the sum
+// of the maximum signal speeds in each coordinate direction — it's an
+// upper bound on the fastest wave that can cross an element boundary.
+//
+// ALGORITHM:
+//   1. Forward-transform modal coefficients to physical values at Nq^3
+//      quadrature points (same 3D tensor-product evaluation as in the
+//      volume kernel).
+//   2. Compute wavespeed at each quadrature point.
+//   3. Reduce (find max) within the element.
+//
+// The host then reduces across all elements to get the global max.
+// ============================================================================
+
 #include "eulerHelpers.h"
 
 @kernel void maxWavespeedKernel(const int Nelements,
@@ -7,41 +30,53 @@
 
   for (int e = 0; e < Nelements; ++e; @outer) {
 
-    @shared double s_maxS[p_Nq2];
+    // Per-thread wavespeed values, stored in shared memory for reduction
+    @shared double s_maxS[p_Nq3];
 
-    for (int n = 0; n < p_Nq2; ++n; @inner) {
-      const int q = n / p_Nq;
-      const int p = n % p_Nq;
+    // Phase 1: Forward transform + wavespeed evaluation (one thread per quad point)
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      // Map flat index to 3D quadrature indices
+      const int r = n / (p_Nq * p_Nq);   // zeta
+      const int q = (n / p_Nq) % p_Nq;   // eta
+      const int p = n % p_Nq;             // xi
 
+      // Reconstruct all 5 conserved variables at this quadrature point
+      // using the same 3D tensor-product contraction as the volume kernel
       double uph[p_Nfields];
       for (int v = 0; v < p_Nfields; ++v) {
-        double temp[p_Np1];
+        double temp2[p_Np1];
         for (int k = 0; k < p_Np1; ++k) {
-          double s = 0.0;
-          for (int l = 0; l < p_Np1; ++l)
-            s += Phi[q * p_Np1 + l] * Q[e * p_Nfields * p_Np2 + v * p_Np2 + l * p_Np1 + k];
-          temp[k] = s;
+          double t2 = 0.0;
+          for (int l = 0; l < p_Np1; ++l) {
+            double t1 = 0.0;
+            for (int m = 0; m < p_Np1; ++m)
+              t1 += Phi[r * p_Np1 + m] * Q[e * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            t2 += Phi[q * p_Np1 + l] * t1;
+          }
+          temp2[k] = t2;
         }
         double s = 0.0;
         for (int k = 0; k < p_Np1; ++k)
-          s += Phi[p * p_Np1 + k] * temp[k];
+          s += Phi[p * p_Np1 + k] * temp2[k];
         uph[v] = s;
       }
 
-      // Wavespeed = |u| + |v| + a
+      // Compute local wavespeed: |u| + |v| + |w| + sound_speed
       const double rho = uph[0];
       const double u_abs = fabs(uph[1] / rho);
       const double v_abs = fabs(uph[2] / rho);
-      const double pp = eulerPressure(rho, uph[1], uph[2], uph[3]);
+      const double w_abs = fabs(uph[3] / rho);
+      const double pp = eulerPressure(rho, uph[1], uph[2], uph[3], uph[4]);
       const double a = sqrt(p_gamma * pp / rho);
-      s_maxS[n] = u_abs + v_abs + a;
+      s_maxS[n] = u_abs + v_abs + w_abs + a;
     }
 
-    // Serial reduction within the block
-    for (int n = 0; n < p_Nq2; ++n; @inner) {
+    // Phase 2: Reduction — find max wavespeed across all quad points in this element.
+    // Done serially by thread 0 (simple but sufficient for moderate Nq^3).
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
       if (n == 0) {
         double mx = s_maxS[0];
-        for (int i = 1; i < p_Nq2; ++i) {
+        for (int i = 1; i < p_Nq3; ++i) {
           if (s_maxS[i] > mx) mx = s_maxS[i];
         }
         elemMaxS[e] = mx;
