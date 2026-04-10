@@ -1,0 +1,999 @@
+// ============================================================================
+// viscousSurfaceKernel.okl — DG viscous surface integral (SIP method)
+//
+// Computes the three SIP surface terms for each of 6 faces per element:
+//
+// 1. Consistency: -{Fv_n(avg_state, avg_grad)} * phi dA
+// 2. Symmetry:    -{dphi/dn} * sigma(avg_state, [[U]]) dA
+// 3. Penalty:     +(eta/h) * [[U]] * phi dA
+//
+// ALGORITHM per face:
+//
+// Step 1 (cooperative): Boundary contractions — value AND normal derivative.
+//   s_cLoc[v,j,i]  = Sigma_n PhiBdry[n] * Q_local[v,...,n,...]
+//   s_cNbr[v,j,i]  = Sigma_n PhiBdry_nbr[n] * Q_neighbor[v,...,n,...]
+//   s_cdLoc[v,j,i] = Sigma_n dPhiBdry[n] * Q_local[v,...,n,...]
+//   s_cdNbr[v,j,i] = Sigma_n dPhiBdry_nbr[n] * Q_neighbor[v,...,n,...]
+//
+// Step 2 (Nq^2 threads): 2D contraction to face quad points.
+//   Reconstruct qL, qR, gradL, gradR at each face quad point.
+//   Compute averaged viscous flux, jump, symmetry flux, penalty.
+//   Store consistency+penalty flux in s_nflux, symmetry flux in s_nfluxS.
+//
+// Step 3 (Np threads): Two scatter passes.
+//   Consistency+penalty: RHS -= s_d * PhiBdry[k] * integral(s_nflux)
+//   Symmetry:            RHS -= 0.5 * s_d^2 * dPhiBdry[k] * integral(s_nfluxS)
+// ============================================================================
+
+#include "eulerHelpers.h"
+#include "viscousHelpers.h"
+
+@kernel void viscousSurfaceKernel(const int Nelements,
+                                  const int Nx, const int Ny, const int Nz,
+                                  const double sx, const double sy, const double sz,
+                                  const double mu, const double Pr, const double sipC,
+                                  @restrict const double *Q,
+                                  @restrict const double *Phi,
+                                  @restrict const double *dPhi,
+                                  @restrict const double *PhiL,
+                                  @restrict const double *PhiR,
+                                  @restrict const double *dPhiL,
+                                  @restrict const double *dPhiR,
+                                  @restrict const double *wq,
+                                  @restrict double *RHS) {
+
+  for (int e = 0; e < Nelements; ++e; @outer) {
+
+    @shared double s_cLoc[p_Nfields * p_Np2];
+    @shared double s_cNbr[p_Nfields * p_Np2];
+    @shared double s_cdLoc[p_Nfields * p_Np2];
+    @shared double s_cdNbr[p_Nfields * p_Np2];
+    @shared double s_nflux[p_Nfields * p_Nq2];
+    @shared double s_nfluxS[p_Nfields * p_Nq2];
+
+    const int ex = e % Nx;
+    const int ey = (e / Nx) % Ny;
+    const int ez = e / (Nx * Ny);
+
+    const double kappa = mu * p_gamma / ((p_gamma - 1.0) * Pr);
+
+    // ==================================================================
+    // Right face (xi = +1, outward normal = (+1, 0, 0))
+    // Boundary contraction over k (xi modes)
+    // Face tangent quad: fp -> eta (l), fq -> zeta (m)
+    // ==================================================================
+    {
+      const int ex_R = (ex + 1) % Nx;
+      const int elem_R = ez * Nx * Ny + ey * Nx + ex_R;
+      const double sn = sx;
+      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+
+      // Step 1: Boundary contractions (cooperative)
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        int i = n;
+        while (i < p_Nfields * p_Np2) {
+          const int v  = i / p_Np2;
+          const int ml = i % p_Np2;
+
+          double cL = 0.0, cN = 0.0, cdL = 0.0, cdN = 0.0;
+          for (int k = 0; k < p_Np1; ++k) {
+            const double qLoc = Q[e      * p_Nfields * p_Np + v * p_Np + ml * p_Np1 + k];
+            const double qNbr = Q[elem_R * p_Nfields * p_Np + v * p_Np + ml * p_Np1 + k];
+            cL  += PhiR[k]  * qLoc;
+            cN  += PhiL[k]  * qNbr;
+            cdL += dPhiR[k] * qLoc;
+            cdN += dPhiL[k] * qNbr;
+          }
+          s_cLoc[i]  = cL;
+          s_cNbr[i]  = cN;
+          s_cdLoc[i] = cdL;
+          s_cdNbr[i] = cdN;
+          i += p_surfBlock;
+        }
+      }
+
+      // Step 2: 2D contraction + viscous SIP flux computation
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;   // zeta quad
+          const int fp = n % p_Nq;   // eta quad
+
+          double qL[p_Nfields], qR[p_Nfields];
+          double dqL_n[p_Nfields], dqR_n[p_Nfields];
+          double dqL_t1[p_Nfields], dqR_t1[p_Nfields];
+          double dqL_t2[p_Nfields], dqR_t2[p_Nfields];
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double vL = 0.0, vN = 0.0;
+            double dnL = 0.0, dnN = 0.0;
+            double dt1L = 0.0, dt1N = 0.0;
+            double dt2L = 0.0, dt2N = 0.0;
+
+            for (int m = 0; m < p_Np1; ++m) {
+              double tL = 0.0, tN = 0.0;
+              double tdnL = 0.0, tdnN = 0.0;
+              double tdt1L = 0.0, tdt1N = 0.0;
+
+              for (int l = 0; l < p_Np1; ++l) {
+                const double phiL_fp = Phi[fp * p_Np1 + l];
+                const double dphiL_fp = dPhi[fp * p_Np1 + l];
+                tL    += phiL_fp  * s_cLoc[v * p_Np2 + m * p_Np1 + l];
+                tN    += phiL_fp  * s_cNbr[v * p_Np2 + m * p_Np1 + l];
+                tdnL  += phiL_fp  * s_cdLoc[v * p_Np2 + m * p_Np1 + l];
+                tdnN  += phiL_fp  * s_cdNbr[v * p_Np2 + m * p_Np1 + l];
+                tdt1L += dphiL_fp * s_cLoc[v * p_Np2 + m * p_Np1 + l];
+                tdt1N += dphiL_fp * s_cNbr[v * p_Np2 + m * p_Np1 + l];
+              }
+
+              const double phi_fq  = Phi[fq * p_Np1 + m];
+              const double dphi_fq = dPhi[fq * p_Np1 + m];
+              vL   += phi_fq  * tL;     vN   += phi_fq  * tN;
+              dnL  += phi_fq  * tdnL;   dnN  += phi_fq  * tdnN;
+              dt1L += phi_fq  * tdt1L;  dt1N += phi_fq  * tdt1N;
+              dt2L += dphi_fq * tL;     dt2N += dphi_fq * tN;
+            }
+
+            qL[v] = vL;         qR[v] = vN;
+            dqL_n[v]  = sn * dnL;  dqR_n[v]  = sn * dnN;   // d/dx (normal)
+            dqL_t1[v] = sy * dt1L; dqR_t1[v] = sy * dt1N;  // d/dy (tangent 1)
+            dqL_t2[v] = sz * dt2L; dqR_t2[v] = sz * dt2N;  // d/dz (tangent 2)
+          }
+
+          // Average state and gradients
+          double avg_q[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            avg_q[v] = 0.5 * (qL[v] + qR[v]);
+
+          const double rho_a = avg_q[0];
+          const double inv_rho_a = 1.0 / rho_a;
+          const double u_a = avg_q[1] * inv_rho_a;
+          const double v_a = avg_q[2] * inv_rho_a;
+          const double w_a = avg_q[3] * inv_rho_a;
+          const double q2_a = u_a * u_a + v_a * v_a + w_a * w_a;
+          const double p_a = (p_gamma - 1.0) * (avg_q[4] - 0.5 * rho_a * q2_a);
+          const double T_a = p_a * inv_rho_a;
+
+          // Average conserved gradients in each physical direction
+          double avg_dx[p_Nfields], avg_dy[p_Nfields], avg_dz[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            avg_dx[v] = 0.5 * (dqL_n[v]  + dqR_n[v]);   // x = normal
+            avg_dy[v] = 0.5 * (dqL_t1[v] + dqR_t1[v]);  // y = tangent 1
+            avg_dz[v] = 0.5 * (dqL_t2[v] + dqR_t2[v]);  // z = tangent 2
+          }
+
+          // Convert to primitive gradients
+          double dprim_x[4], dprim_y[4], dprim_z[4];
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dx, dprim_x);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dy, dprim_y);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dz, dprim_z);
+
+          const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+          const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+          const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+          const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+          // Viscous normal flux from averaged quantities: Fv . n
+          double fvx[5], fvy[5], fvz[5];
+          viscousFlux(rho_a, u_a, v_a, w_a, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+          double Fv_n[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            Fv_n[v] = fvx[v];  // n = (1,0,0) for right x-face
+
+          // Jump and symmetry flux
+          double jump[p_Nfields], sigma[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            jump[v] = qL[v] - qR[v];
+
+          sipSymmetryFlux(avg_q, jump, 1.0, 0.0, 0.0, sn, mu, Pr, sigma);
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            s_nflux[v * p_Nq2 + n]  = -Fv_n[v] + eta_pen * jump[v];
+            s_nfluxS[v * p_Nq2 + n] = -sigma[v];
+          }
+        }
+      }
+
+      // Step 3: Scatter to RHS (two passes)
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f_cp = 0.0, f_sym = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double g_cp = 0.0, g_sym = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp) {
+                g_cp  += wq[fp] * Phi[fp * p_Np1 + l] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+                g_sym += wq[fp] * Phi[fp * p_Np1 + l] * s_nfluxS[v * p_Nq2 + fq * p_Nq + fp];
+              }
+              f_cp  += wq[fq] * Phi[fq * p_Np1 + m] * g_cp;
+              f_sym += wq[fq] * Phi[fq * p_Np1 + m] * g_sym;
+            }
+            RHS[e * p_Nfields * p_Np + v * p_Np + n]
+              -= sn * PhiR[k] * f_cp + 0.5 * sn * sn * dPhiR[k] * f_sym;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Left face (xi = -1, outward normal = (-1, 0, 0))
+    // ==================================================================
+    {
+      const int ex_L = (ex - 1 + Nx) % Nx;
+      const int elem_L = ez * Nx * Ny + ey * Nx + ex_L;
+      const double sn = sx;
+      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        int i = n;
+        while (i < p_Nfields * p_Np2) {
+          const int v  = i / p_Np2;
+          const int ml = i % p_Np2;
+
+          double cL = 0.0, cN = 0.0, cdL = 0.0, cdN = 0.0;
+          for (int k = 0; k < p_Np1; ++k) {
+            const double qLoc = Q[e      * p_Nfields * p_Np + v * p_Np + ml * p_Np1 + k];
+            const double qNbr = Q[elem_L * p_Nfields * p_Np + v * p_Np + ml * p_Np1 + k];
+            cL  += PhiL[k]  * qLoc;
+            cN  += PhiR[k]  * qNbr;
+            cdL += dPhiL[k] * qLoc;
+            cdN += dPhiR[k] * qNbr;
+          }
+          s_cLoc[i]  = cL;
+          s_cNbr[i]  = cN;
+          s_cdLoc[i] = cdL;
+          s_cdNbr[i] = cdN;
+          i += p_surfBlock;
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;
+          const int fp = n % p_Nq;
+
+          double qL[p_Nfields], qR[p_Nfields];
+          double dqL_n[p_Nfields], dqR_n[p_Nfields];
+          double dqL_t1[p_Nfields], dqR_t1[p_Nfields];
+          double dqL_t2[p_Nfields], dqR_t2[p_Nfields];
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double vL = 0.0, vN = 0.0;
+            double dnL = 0.0, dnN = 0.0;
+            double dt1L = 0.0, dt1N = 0.0;
+            double dt2L = 0.0, dt2N = 0.0;
+
+            for (int m = 0; m < p_Np1; ++m) {
+              double tL = 0.0, tN = 0.0;
+              double tdnL = 0.0, tdnN = 0.0;
+              double tdt1L = 0.0, tdt1N = 0.0;
+
+              for (int l = 0; l < p_Np1; ++l) {
+                const double phiL_fp = Phi[fp * p_Np1 + l];
+                const double dphiL_fp = dPhi[fp * p_Np1 + l];
+                tL    += phiL_fp  * s_cLoc[v * p_Np2 + m * p_Np1 + l];
+                tN    += phiL_fp  * s_cNbr[v * p_Np2 + m * p_Np1 + l];
+                tdnL  += phiL_fp  * s_cdLoc[v * p_Np2 + m * p_Np1 + l];
+                tdnN  += phiL_fp  * s_cdNbr[v * p_Np2 + m * p_Np1 + l];
+                tdt1L += dphiL_fp * s_cLoc[v * p_Np2 + m * p_Np1 + l];
+                tdt1N += dphiL_fp * s_cNbr[v * p_Np2 + m * p_Np1 + l];
+              }
+
+              const double phi_fq  = Phi[fq * p_Np1 + m];
+              const double dphi_fq = dPhi[fq * p_Np1 + m];
+              vL   += phi_fq  * tL;     vN   += phi_fq  * tN;
+              dnL  += phi_fq  * tdnL;   dnN  += phi_fq  * tdnN;
+              dt1L += phi_fq  * tdt1L;  dt1N += phi_fq  * tdt1N;
+              dt2L += dphi_fq * tL;     dt2N += dphi_fq * tN;
+            }
+
+            qL[v] = vL;         qR[v] = vN;
+            dqL_n[v]  = sn * dnL;  dqR_n[v]  = sn * dnN;
+            dqL_t1[v] = sy * dt1L; dqR_t1[v] = sy * dt1N;
+            dqL_t2[v] = sz * dt2L; dqR_t2[v] = sz * dt2N;
+          }
+
+          double avg_q[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            avg_q[v] = 0.5 * (qL[v] + qR[v]);
+
+          const double rho_a = avg_q[0];
+          const double inv_rho_a = 1.0 / rho_a;
+          const double u_a = avg_q[1] * inv_rho_a;
+          const double v_a = avg_q[2] * inv_rho_a;
+          const double w_a = avg_q[3] * inv_rho_a;
+          const double q2_a = u_a * u_a + v_a * v_a + w_a * w_a;
+          const double p_a = (p_gamma - 1.0) * (avg_q[4] - 0.5 * rho_a * q2_a);
+          const double T_a = p_a * inv_rho_a;
+
+          double avg_dx[p_Nfields], avg_dy[p_Nfields], avg_dz[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            avg_dx[v] = 0.5 * (dqL_n[v]  + dqR_n[v]);
+            avg_dy[v] = 0.5 * (dqL_t1[v] + dqR_t1[v]);
+            avg_dz[v] = 0.5 * (dqL_t2[v] + dqR_t2[v]);
+          }
+
+          double dprim_x[4], dprim_y[4], dprim_z[4];
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dx, dprim_x);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dy, dprim_y);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dz, dprim_z);
+
+          const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+          const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+          const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+          const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+          double fvx[5], fvy[5], fvz[5];
+          viscousFlux(rho_a, u_a, v_a, w_a, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+          // n = (-1,0,0), so Fv_n = -fvx
+          double Fv_n[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            Fv_n[v] = -fvx[v];
+
+          double jump[p_Nfields], sigma[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            jump[v] = qL[v] - qR[v];
+
+          sipSymmetryFlux(avg_q, jump, -1.0, 0.0, 0.0, sn, mu, Pr, sigma);
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            s_nflux[v * p_Nq2 + n]  = Fv_n[v] - eta_pen * jump[v];
+            s_nfluxS[v * p_Nq2 + n] = -sigma[v];
+          }
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f_cp = 0.0, f_sym = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double g_cp = 0.0, g_sym = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp) {
+                g_cp  += wq[fp] * Phi[fp * p_Np1 + l] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+                g_sym += wq[fp] * Phi[fp * p_Np1 + l] * s_nfluxS[v * p_Nq2 + fq * p_Nq + fp];
+              }
+              f_cp  += wq[fq] * Phi[fq * p_Np1 + m] * g_cp;
+              f_sym += wq[fq] * Phi[fq * p_Np1 + m] * g_sym;
+            }
+            RHS[e * p_Nfields * p_Np + v * p_Np + n]
+              += sn * PhiL[k] * f_cp + 0.5 * sn * sn * dPhiL[k] * f_sym;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Top face (eta = +1, outward normal = (0, +1, 0))
+    // Boundary contraction over l (eta modes)
+    // Stored: s_c[v*Np2 + m*Np1 + k] (outer=m, inner=k)
+    // Face tangent quad: fp -> xi (k), fq -> zeta (m)
+    // ==================================================================
+    {
+      const int ey_T = (ey + 1) % Ny;
+      const int elem_T = ez * Nx * Ny + ey_T * Nx + ex;
+      const double sn = sy;
+      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        int i = n;
+        while (i < p_Nfields * p_Np2) {
+          const int v  = i / p_Np2;
+          const int mk = i % p_Np2;
+          const int m  = mk / p_Np1;
+          const int k  = mk % p_Np1;
+
+          double cL = 0.0, cN = 0.0, cdL = 0.0, cdN = 0.0;
+          for (int l = 0; l < p_Np1; ++l) {
+            const double qLoc = Q[e      * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            const double qNbr = Q[elem_T * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            cL  += PhiR[l]  * qLoc;
+            cN  += PhiL[l]  * qNbr;
+            cdL += dPhiR[l] * qLoc;
+            cdN += dPhiL[l] * qNbr;
+          }
+          s_cLoc[i]  = cL;
+          s_cNbr[i]  = cN;
+          s_cdLoc[i] = cdL;
+          s_cdNbr[i] = cdN;
+          i += p_surfBlock;
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;   // zeta quad
+          const int fp = n % p_Nq;   // xi quad
+
+          double qL[p_Nfields], qR[p_Nfields];
+          double dqL_n[p_Nfields], dqR_n[p_Nfields];
+          double dqL_t1[p_Nfields], dqR_t1[p_Nfields];
+          double dqL_t2[p_Nfields], dqR_t2[p_Nfields];
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double vL = 0.0, vN = 0.0;
+            double dnL = 0.0, dnN = 0.0;
+            double dt1L = 0.0, dt1N = 0.0;
+            double dt2L = 0.0, dt2N = 0.0;
+
+            for (int m = 0; m < p_Np1; ++m) {
+              double tL = 0.0, tN = 0.0;
+              double tdnL = 0.0, tdnN = 0.0;
+              double tdt1L = 0.0, tdt1N = 0.0;
+
+              for (int k = 0; k < p_Np1; ++k) {
+                const double phi_fp  = Phi[fp * p_Np1 + k];
+                const double dphi_fp = dPhi[fp * p_Np1 + k];
+                tL    += phi_fp  * s_cLoc[v * p_Np2 + m * p_Np1 + k];
+                tN    += phi_fp  * s_cNbr[v * p_Np2 + m * p_Np1 + k];
+                tdnL  += phi_fp  * s_cdLoc[v * p_Np2 + m * p_Np1 + k];
+                tdnN  += phi_fp  * s_cdNbr[v * p_Np2 + m * p_Np1 + k];
+                tdt1L += dphi_fp * s_cLoc[v * p_Np2 + m * p_Np1 + k];
+                tdt1N += dphi_fp * s_cNbr[v * p_Np2 + m * p_Np1 + k];
+              }
+
+              const double phi_fq  = Phi[fq * p_Np1 + m];
+              const double dphi_fq = dPhi[fq * p_Np1 + m];
+              vL   += phi_fq  * tL;     vN   += phi_fq  * tN;
+              dnL  += phi_fq  * tdnL;   dnN  += phi_fq  * tdnN;
+              dt1L += phi_fq  * tdt1L;  dt1N += phi_fq  * tdt1N;
+              dt2L += dphi_fq * tL;     dt2N += dphi_fq * tN;
+            }
+
+            qL[v] = vL;         qR[v] = vN;
+            dqL_n[v]  = sn * dnL;  dqR_n[v]  = sn * dnN;   // d/dy (normal)
+            dqL_t1[v] = sx * dt1L; dqR_t1[v] = sx * dt1N;  // d/dx (tangent 1)
+            dqL_t2[v] = sz * dt2L; dqR_t2[v] = sz * dt2N;  // d/dz (tangent 2)
+          }
+
+          double avg_q[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            avg_q[v] = 0.5 * (qL[v] + qR[v]);
+
+          const double rho_a = avg_q[0];
+          const double inv_rho_a = 1.0 / rho_a;
+          const double u_a = avg_q[1] * inv_rho_a;
+          const double v_a = avg_q[2] * inv_rho_a;
+          const double w_a = avg_q[3] * inv_rho_a;
+          const double q2_a = u_a * u_a + v_a * v_a + w_a * w_a;
+          const double p_a = (p_gamma - 1.0) * (avg_q[4] - 0.5 * rho_a * q2_a);
+          const double T_a = p_a * inv_rho_a;
+
+          // Note: for y-face, physical directions are: normal=y, t1=x, t2=z
+          double avg_dx[p_Nfields], avg_dy[p_Nfields], avg_dz[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            avg_dx[v] = 0.5 * (dqL_t1[v] + dqR_t1[v]);  // x = tangent 1
+            avg_dy[v] = 0.5 * (dqL_n[v]  + dqR_n[v]);   // y = normal
+            avg_dz[v] = 0.5 * (dqL_t2[v] + dqR_t2[v]);  // z = tangent 2
+          }
+
+          double dprim_x[4], dprim_y[4], dprim_z[4];
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dx, dprim_x);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dy, dprim_y);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dz, dprim_z);
+
+          const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+          const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+          const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+          const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+          double fvx[5], fvy[5], fvz[5];
+          viscousFlux(rho_a, u_a, v_a, w_a, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+          double Fv_n[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            Fv_n[v] = fvy[v];  // n = (0,1,0)
+
+          double jump[p_Nfields], sigma[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            jump[v] = qL[v] - qR[v];
+
+          sipSymmetryFlux(avg_q, jump, 0.0, 1.0, 0.0, sn, mu, Pr, sigma);
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            s_nflux[v * p_Nq2 + n]  = -Fv_n[v] + eta_pen * jump[v];
+            s_nfluxS[v * p_Nq2 + n] = -sigma[v];
+          }
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f_cp = 0.0, f_sym = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double g_cp = 0.0, g_sym = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp) {
+                g_cp  += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+                g_sym += wq[fp] * Phi[fp * p_Np1 + k] * s_nfluxS[v * p_Nq2 + fq * p_Nq + fp];
+              }
+              f_cp  += wq[fq] * Phi[fq * p_Np1 + m] * g_cp;
+              f_sym += wq[fq] * Phi[fq * p_Np1 + m] * g_sym;
+            }
+            RHS[e * p_Nfields * p_Np + v * p_Np + n]
+              -= sn * PhiR[l] * f_cp + 0.5 * sn * sn * dPhiR[l] * f_sym;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Bottom face (eta = -1, outward normal = (0, -1, 0))
+    // ==================================================================
+    {
+      const int ey_B = (ey - 1 + Ny) % Ny;
+      const int elem_B = ez * Nx * Ny + ey_B * Nx + ex;
+      const double sn = sy;
+      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        int i = n;
+        while (i < p_Nfields * p_Np2) {
+          const int v  = i / p_Np2;
+          const int mk = i % p_Np2;
+          const int m  = mk / p_Np1;
+          const int k  = mk % p_Np1;
+
+          double cL = 0.0, cN = 0.0, cdL = 0.0, cdN = 0.0;
+          for (int l = 0; l < p_Np1; ++l) {
+            const double qLoc = Q[e      * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            const double qNbr = Q[elem_B * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            cL  += PhiL[l]  * qLoc;
+            cN  += PhiR[l]  * qNbr;
+            cdL += dPhiL[l] * qLoc;
+            cdN += dPhiR[l] * qNbr;
+          }
+          s_cLoc[i]  = cL;
+          s_cNbr[i]  = cN;
+          s_cdLoc[i] = cdL;
+          s_cdNbr[i] = cdN;
+          i += p_surfBlock;
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;
+          const int fp = n % p_Nq;
+
+          double qL[p_Nfields], qR[p_Nfields];
+          double dqL_n[p_Nfields], dqR_n[p_Nfields];
+          double dqL_t1[p_Nfields], dqR_t1[p_Nfields];
+          double dqL_t2[p_Nfields], dqR_t2[p_Nfields];
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double vL = 0.0, vN = 0.0;
+            double dnL = 0.0, dnN = 0.0;
+            double dt1L = 0.0, dt1N = 0.0;
+            double dt2L = 0.0, dt2N = 0.0;
+
+            for (int m = 0; m < p_Np1; ++m) {
+              double tL = 0.0, tN = 0.0;
+              double tdnL = 0.0, tdnN = 0.0;
+              double tdt1L = 0.0, tdt1N = 0.0;
+
+              for (int k = 0; k < p_Np1; ++k) {
+                const double phi_fp  = Phi[fp * p_Np1 + k];
+                const double dphi_fp = dPhi[fp * p_Np1 + k];
+                tL    += phi_fp  * s_cLoc[v * p_Np2 + m * p_Np1 + k];
+                tN    += phi_fp  * s_cNbr[v * p_Np2 + m * p_Np1 + k];
+                tdnL  += phi_fp  * s_cdLoc[v * p_Np2 + m * p_Np1 + k];
+                tdnN  += phi_fp  * s_cdNbr[v * p_Np2 + m * p_Np1 + k];
+                tdt1L += dphi_fp * s_cLoc[v * p_Np2 + m * p_Np1 + k];
+                tdt1N += dphi_fp * s_cNbr[v * p_Np2 + m * p_Np1 + k];
+              }
+
+              const double phi_fq  = Phi[fq * p_Np1 + m];
+              const double dphi_fq = dPhi[fq * p_Np1 + m];
+              vL   += phi_fq  * tL;     vN   += phi_fq  * tN;
+              dnL  += phi_fq  * tdnL;   dnN  += phi_fq  * tdnN;
+              dt1L += phi_fq  * tdt1L;  dt1N += phi_fq  * tdt1N;
+              dt2L += dphi_fq * tL;     dt2N += dphi_fq * tN;
+            }
+
+            qL[v] = vL;         qR[v] = vN;
+            dqL_n[v]  = sn * dnL;  dqR_n[v]  = sn * dnN;
+            dqL_t1[v] = sx * dt1L; dqR_t1[v] = sx * dt1N;
+            dqL_t2[v] = sz * dt2L; dqR_t2[v] = sz * dt2N;
+          }
+
+          double avg_q[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            avg_q[v] = 0.5 * (qL[v] + qR[v]);
+
+          const double rho_a = avg_q[0];
+          const double inv_rho_a = 1.0 / rho_a;
+          const double u_a = avg_q[1] * inv_rho_a;
+          const double v_a = avg_q[2] * inv_rho_a;
+          const double w_a = avg_q[3] * inv_rho_a;
+          const double q2_a = u_a * u_a + v_a * v_a + w_a * w_a;
+          const double p_a = (p_gamma - 1.0) * (avg_q[4] - 0.5 * rho_a * q2_a);
+          const double T_a = p_a * inv_rho_a;
+
+          double avg_dx[p_Nfields], avg_dy[p_Nfields], avg_dz[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            avg_dx[v] = 0.5 * (dqL_t1[v] + dqR_t1[v]);
+            avg_dy[v] = 0.5 * (dqL_n[v]  + dqR_n[v]);
+            avg_dz[v] = 0.5 * (dqL_t2[v] + dqR_t2[v]);
+          }
+
+          double dprim_x[4], dprim_y[4], dprim_z[4];
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dx, dprim_x);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dy, dprim_y);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dz, dprim_z);
+
+          const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+          const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+          const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+          const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+          double fvx[5], fvy[5], fvz[5];
+          viscousFlux(rho_a, u_a, v_a, w_a, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+          double Fv_n[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            Fv_n[v] = -fvy[v];  // n = (0,-1,0)
+
+          double jump[p_Nfields], sigma[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            jump[v] = qL[v] - qR[v];
+
+          sipSymmetryFlux(avg_q, jump, 0.0, -1.0, 0.0, sn, mu, Pr, sigma);
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            s_nflux[v * p_Nq2 + n]  = Fv_n[v] - eta_pen * jump[v];
+            s_nfluxS[v * p_Nq2 + n] = -sigma[v];
+          }
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f_cp = 0.0, f_sym = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double g_cp = 0.0, g_sym = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp) {
+                g_cp  += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+                g_sym += wq[fp] * Phi[fp * p_Np1 + k] * s_nfluxS[v * p_Nq2 + fq * p_Nq + fp];
+              }
+              f_cp  += wq[fq] * Phi[fq * p_Np1 + m] * g_cp;
+              f_sym += wq[fq] * Phi[fq * p_Np1 + m] * g_sym;
+            }
+            RHS[e * p_Nfields * p_Np + v * p_Np + n]
+              += sn * PhiL[l] * f_cp + 0.5 * sn * sn * dPhiL[l] * f_sym;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Front face (zeta = +1, outward normal = (0, 0, +1))
+    // Boundary contraction over m (zeta modes)
+    // Stored: s_c[v*Np2 + l*Np1 + k] (outer=l, inner=k)
+    // Face tangent quad: fp -> xi (k), fq -> eta (l)
+    // ==================================================================
+    {
+      const int ez_F = (ez + 1) % Nz;
+      const int elem_F = ez_F * Nx * Ny + ey * Nx + ex;
+      const double sn = sz;
+      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        int i = n;
+        while (i < p_Nfields * p_Np2) {
+          const int v  = i / p_Np2;
+          const int lk = i % p_Np2;
+          const int l  = lk / p_Np1;
+          const int k  = lk % p_Np1;
+
+          double cL = 0.0, cN = 0.0, cdL = 0.0, cdN = 0.0;
+          for (int m = 0; m < p_Np1; ++m) {
+            const double qLoc = Q[e      * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            const double qNbr = Q[elem_F * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            cL  += PhiR[m]  * qLoc;
+            cN  += PhiL[m]  * qNbr;
+            cdL += dPhiR[m] * qLoc;
+            cdN += dPhiL[m] * qNbr;
+          }
+          s_cLoc[i]  = cL;
+          s_cNbr[i]  = cN;
+          s_cdLoc[i] = cdL;
+          s_cdNbr[i] = cdN;
+          i += p_surfBlock;
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;   // eta quad
+          const int fp = n % p_Nq;   // xi quad
+
+          double qL[p_Nfields], qR[p_Nfields];
+          double dqL_n[p_Nfields], dqR_n[p_Nfields];
+          double dqL_t1[p_Nfields], dqR_t1[p_Nfields];
+          double dqL_t2[p_Nfields], dqR_t2[p_Nfields];
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double vL = 0.0, vN = 0.0;
+            double dnL = 0.0, dnN = 0.0;
+            double dt1L = 0.0, dt1N = 0.0;
+            double dt2L = 0.0, dt2N = 0.0;
+
+            for (int l = 0; l < p_Np1; ++l) {
+              double tL = 0.0, tN = 0.0;
+              double tdnL = 0.0, tdnN = 0.0;
+              double tdt1L = 0.0, tdt1N = 0.0;
+
+              for (int k = 0; k < p_Np1; ++k) {
+                const double phi_fp  = Phi[fp * p_Np1 + k];
+                const double dphi_fp = dPhi[fp * p_Np1 + k];
+                tL    += phi_fp  * s_cLoc[v * p_Np2 + l * p_Np1 + k];
+                tN    += phi_fp  * s_cNbr[v * p_Np2 + l * p_Np1 + k];
+                tdnL  += phi_fp  * s_cdLoc[v * p_Np2 + l * p_Np1 + k];
+                tdnN  += phi_fp  * s_cdNbr[v * p_Np2 + l * p_Np1 + k];
+                tdt1L += dphi_fp * s_cLoc[v * p_Np2 + l * p_Np1 + k];
+                tdt1N += dphi_fp * s_cNbr[v * p_Np2 + l * p_Np1 + k];
+              }
+
+              const double phi_fq  = Phi[fq * p_Np1 + l];
+              const double dphi_fq = dPhi[fq * p_Np1 + l];
+              vL   += phi_fq  * tL;     vN   += phi_fq  * tN;
+              dnL  += phi_fq  * tdnL;   dnN  += phi_fq  * tdnN;
+              dt1L += phi_fq  * tdt1L;  dt1N += phi_fq  * tdt1N;
+              dt2L += dphi_fq * tL;     dt2N += dphi_fq * tN;
+            }
+
+            qL[v] = vL;         qR[v] = vN;
+            dqL_n[v]  = sn * dnL;  dqR_n[v]  = sn * dnN;   // d/dz (normal)
+            dqL_t1[v] = sx * dt1L; dqR_t1[v] = sx * dt1N;  // d/dx (tangent 1)
+            dqL_t2[v] = sy * dt2L; dqR_t2[v] = sy * dt2N;  // d/dy (tangent 2)
+          }
+
+          double avg_q[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            avg_q[v] = 0.5 * (qL[v] + qR[v]);
+
+          const double rho_a = avg_q[0];
+          const double inv_rho_a = 1.0 / rho_a;
+          const double u_a = avg_q[1] * inv_rho_a;
+          const double v_a = avg_q[2] * inv_rho_a;
+          const double w_a = avg_q[3] * inv_rho_a;
+          const double q2_a = u_a * u_a + v_a * v_a + w_a * w_a;
+          const double p_a = (p_gamma - 1.0) * (avg_q[4] - 0.5 * rho_a * q2_a);
+          const double T_a = p_a * inv_rho_a;
+
+          // For z-face: normal=z, t1=x, t2=y
+          double avg_dx[p_Nfields], avg_dy[p_Nfields], avg_dz[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            avg_dx[v] = 0.5 * (dqL_t1[v] + dqR_t1[v]);  // x = tangent 1
+            avg_dy[v] = 0.5 * (dqL_t2[v] + dqR_t2[v]);  // y = tangent 2
+            avg_dz[v] = 0.5 * (dqL_n[v]  + dqR_n[v]);   // z = normal
+          }
+
+          double dprim_x[4], dprim_y[4], dprim_z[4];
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dx, dprim_x);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dy, dprim_y);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dz, dprim_z);
+
+          const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+          const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+          const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+          const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+          double fvx[5], fvy[5], fvz[5];
+          viscousFlux(rho_a, u_a, v_a, w_a, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+          double Fv_n[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            Fv_n[v] = fvz[v];  // n = (0,0,1)
+
+          double jump[p_Nfields], sigma[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            jump[v] = qL[v] - qR[v];
+
+          sipSymmetryFlux(avg_q, jump, 0.0, 0.0, 1.0, sn, mu, Pr, sigma);
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            s_nflux[v * p_Nq2 + n]  = -Fv_n[v] + eta_pen * jump[v];
+            s_nfluxS[v * p_Nq2 + n] = -sigma[v];
+          }
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f_cp = 0.0, f_sym = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double g_cp = 0.0, g_sym = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp) {
+                g_cp  += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+                g_sym += wq[fp] * Phi[fp * p_Np1 + k] * s_nfluxS[v * p_Nq2 + fq * p_Nq + fp];
+              }
+              f_cp  += wq[fq] * Phi[fq * p_Np1 + l] * g_cp;
+              f_sym += wq[fq] * Phi[fq * p_Np1 + l] * g_sym;
+            }
+            RHS[e * p_Nfields * p_Np + v * p_Np + n]
+              -= sn * PhiR[m] * f_cp + 0.5 * sn * sn * dPhiR[m] * f_sym;
+          }
+        }
+      }
+    }
+
+    // ==================================================================
+    // Back face (zeta = -1, outward normal = (0, 0, -1))
+    // ==================================================================
+    {
+      const int ez_B = (ez - 1 + Nz) % Nz;
+      const int elem_B = ez_B * Nx * Ny + ey * Nx + ex;
+      const double sn = sz;
+      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        int i = n;
+        while (i < p_Nfields * p_Np2) {
+          const int v  = i / p_Np2;
+          const int lk = i % p_Np2;
+          const int l  = lk / p_Np1;
+          const int k  = lk % p_Np1;
+
+          double cL = 0.0, cN = 0.0, cdL = 0.0, cdN = 0.0;
+          for (int m = 0; m < p_Np1; ++m) {
+            const double qLoc = Q[e      * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            const double qNbr = Q[elem_B * p_Nfields * p_Np + v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            cL  += PhiL[m]  * qLoc;
+            cN  += PhiR[m]  * qNbr;
+            cdL += dPhiL[m] * qLoc;
+            cdN += dPhiR[m] * qNbr;
+          }
+          s_cLoc[i]  = cL;
+          s_cNbr[i]  = cN;
+          s_cdLoc[i] = cdL;
+          s_cdNbr[i] = cdN;
+          i += p_surfBlock;
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Nq2) {
+          const int fq = n / p_Nq;
+          const int fp = n % p_Nq;
+
+          double qL[p_Nfields], qR[p_Nfields];
+          double dqL_n[p_Nfields], dqR_n[p_Nfields];
+          double dqL_t1[p_Nfields], dqR_t1[p_Nfields];
+          double dqL_t2[p_Nfields], dqR_t2[p_Nfields];
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double vL = 0.0, vN = 0.0;
+            double dnL = 0.0, dnN = 0.0;
+            double dt1L = 0.0, dt1N = 0.0;
+            double dt2L = 0.0, dt2N = 0.0;
+
+            for (int l = 0; l < p_Np1; ++l) {
+              double tL = 0.0, tN = 0.0;
+              double tdnL = 0.0, tdnN = 0.0;
+              double tdt1L = 0.0, tdt1N = 0.0;
+
+              for (int k = 0; k < p_Np1; ++k) {
+                const double phi_fp  = Phi[fp * p_Np1 + k];
+                const double dphi_fp = dPhi[fp * p_Np1 + k];
+                tL    += phi_fp  * s_cLoc[v * p_Np2 + l * p_Np1 + k];
+                tN    += phi_fp  * s_cNbr[v * p_Np2 + l * p_Np1 + k];
+                tdnL  += phi_fp  * s_cdLoc[v * p_Np2 + l * p_Np1 + k];
+                tdnN  += phi_fp  * s_cdNbr[v * p_Np2 + l * p_Np1 + k];
+                tdt1L += dphi_fp * s_cLoc[v * p_Np2 + l * p_Np1 + k];
+                tdt1N += dphi_fp * s_cNbr[v * p_Np2 + l * p_Np1 + k];
+              }
+
+              const double phi_fq  = Phi[fq * p_Np1 + l];
+              const double dphi_fq = dPhi[fq * p_Np1 + l];
+              vL   += phi_fq  * tL;     vN   += phi_fq  * tN;
+              dnL  += phi_fq  * tdnL;   dnN  += phi_fq  * tdnN;
+              dt1L += phi_fq  * tdt1L;  dt1N += phi_fq  * tdt1N;
+              dt2L += dphi_fq * tL;     dt2N += dphi_fq * tN;
+            }
+
+            qL[v] = vL;         qR[v] = vN;
+            dqL_n[v]  = sn * dnL;  dqR_n[v]  = sn * dnN;
+            dqL_t1[v] = sx * dt1L; dqR_t1[v] = sx * dt1N;
+            dqL_t2[v] = sy * dt2L; dqR_t2[v] = sy * dt2N;
+          }
+
+          double avg_q[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            avg_q[v] = 0.5 * (qL[v] + qR[v]);
+
+          const double rho_a = avg_q[0];
+          const double inv_rho_a = 1.0 / rho_a;
+          const double u_a = avg_q[1] * inv_rho_a;
+          const double v_a = avg_q[2] * inv_rho_a;
+          const double w_a = avg_q[3] * inv_rho_a;
+          const double q2_a = u_a * u_a + v_a * v_a + w_a * w_a;
+          const double p_a = (p_gamma - 1.0) * (avg_q[4] - 0.5 * rho_a * q2_a);
+          const double T_a = p_a * inv_rho_a;
+
+          double avg_dx[p_Nfields], avg_dy[p_Nfields], avg_dz[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v) {
+            avg_dx[v] = 0.5 * (dqL_t1[v] + dqR_t1[v]);
+            avg_dy[v] = 0.5 * (dqL_t2[v] + dqR_t2[v]);
+            avg_dz[v] = 0.5 * (dqL_n[v]  + dqR_n[v]);
+          }
+
+          double dprim_x[4], dprim_y[4], dprim_z[4];
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dx, dprim_x);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dy, dprim_y);
+          conservedToPrimitiveGrad(rho_a, u_a, v_a, w_a, T_a, avg_dz, dprim_z);
+
+          const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+          const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+          const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+          const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+          double fvx[5], fvy[5], fvz[5];
+          viscousFlux(rho_a, u_a, v_a, w_a, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+          double Fv_n[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            Fv_n[v] = -fvz[v];  // n = (0,0,-1)
+
+          double jump[p_Nfields], sigma[p_Nfields];
+          for (int v = 0; v < p_Nfields; ++v)
+            jump[v] = qL[v] - qR[v];
+
+          sipSymmetryFlux(avg_q, jump, 0.0, 0.0, -1.0, sn, mu, Pr, sigma);
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            s_nflux[v * p_Nq2 + n]  = Fv_n[v] - eta_pen * jump[v];
+            s_nfluxS[v * p_Nq2 + n] = -sigma[v];
+          }
+        }
+      }
+
+      for (int n = 0; n < p_surfBlock; ++n; @inner) {
+        if (n < p_Np) {
+          const int m = n / p_Np2;
+          const int l = (n / p_Np1) % p_Np1;
+          const int k = n % p_Np1;
+
+          for (int v = 0; v < p_Nfields; ++v) {
+            double f_cp = 0.0, f_sym = 0.0;
+            for (int fq = 0; fq < p_Nq; ++fq) {
+              double g_cp = 0.0, g_sym = 0.0;
+              for (int fp = 0; fp < p_Nq; ++fp) {
+                g_cp  += wq[fp] * Phi[fp * p_Np1 + k] * s_nflux[v * p_Nq2 + fq * p_Nq + fp];
+                g_sym += wq[fp] * Phi[fp * p_Np1 + k] * s_nfluxS[v * p_Nq2 + fq * p_Nq + fp];
+              }
+              f_cp  += wq[fq] * Phi[fq * p_Np1 + l] * g_cp;
+              f_sym += wq[fq] * Phi[fq * p_Np1 + l] * g_sym;
+            }
+            RHS[e * p_Nfields * p_Np + v * p_Np + n]
+              += sn * PhiL[m] * f_cp + 0.5 * sn * sn * dPhiL[m] * f_sym;
+          }
+        }
+      }
+    }
+  }
+}

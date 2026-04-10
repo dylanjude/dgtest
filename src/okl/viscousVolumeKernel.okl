@@ -1,0 +1,330 @@
+// ============================================================================
+// viscousVolumeKernel.okl — DG viscous volume integral in 3D (SIP method)
+//
+// Computes the volume contribution of the viscous fluxes:
+//
+//   RHS[v,m,l,k] += integral_K grad(phi) : Fv(u, grad u) dV
+//
+// where Fv is the Navier-Stokes viscous flux (stress tensor + heat flux).
+//
+// ALGORITHM:
+// Phase 1 — Forward transform + gradient computation + viscous flux eval:
+//   Same factored tensor-product forward as inviscid volume kernel, but
+//   additionally computes reference-space gradients of all 5 conserved
+//   variables at each quadrature point using the intermediate arrays s_Q,
+//   s_T1, and s_T2 that remain in shared memory.
+//
+//   xi-gradient:   uses dPhi in xi contraction on s_T2
+//   eta-gradient:  uses dPhi in eta contraction on s_T1 (per-thread)
+//   zeta-gradient: uses dPhi in zeta contraction on s_Q  (per-thread)
+//
+//   After obtaining physical gradients, converts to primitive variable
+//   gradients, evaluates viscous stress tensor and heat flux, then stores
+//   viscous flux vectors Fvx, Fvy, Fvz in shared memory.
+//
+// Phase 2 — Backward transform: identical structure to inviscid volume kernel.
+//   Projects viscous fluxes onto modal basis with the same += sign convention.
+// ============================================================================
+
+#include "eulerHelpers.h"
+#include "viscousHelpers.h"
+
+@kernel void viscousVolumeKernel(const int Nelements,
+                                 const double sx, const double sy, const double sz,
+                                 const double mu, const double Pr,
+                                 @restrict const double *Q,
+                                 @restrict const double *Phi,
+                                 @restrict const double *dPhi,
+                                 @restrict const double *wq,
+                                 @restrict double *RHS) {
+
+  for (int e = 0; e < Nelements; ++e; @outer) {
+
+    @shared double s_Q[p_Nfields * p_Np];
+    @shared double s_T1[p_Nfields * p_Nq * p_Np2];
+    @shared double s_T2[p_Nfields * p_Nq2 * p_Np1];
+    @shared double s_Fvx[p_Nfields * p_Nq3];
+    @shared double s_Fvy[p_Nfields * p_Nq3];
+    @shared double s_Fvz[p_Nfields * p_Nq3];
+
+    // ---- Load modal coefficients into shared memory ----
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Np) {
+        s_Q[i] = Q[e * p_Nfields * p_Np + i];
+        i += p_Nq3;
+      }
+    }
+
+    // ================================================================
+    // Phase 1: Forward transform + gradient eval + viscous flux
+    // ================================================================
+
+    // Step 1: Zeta contraction (cooperative)
+    //   T1[v, r, l, k] = Sigma_m Phi(zeta_r, m) * Q[v, m, l, k]
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Nq * p_Np2) {
+        const int v   = i / (p_Nq * p_Np2);
+        const int rem = i - v * p_Nq * p_Np2;
+        const int r   = rem / p_Np2;
+        const int lk  = rem % p_Np2;
+
+        double val = 0.0;
+        for (int m = 0; m < p_Np1; ++m)
+          val += Phi[r * p_Np1 + m] * s_Q[v * p_Np + m * p_Np2 + lk];
+        s_T1[i] = val;
+        i += p_Nq3;
+      }
+    }
+
+    // Step 2: Eta contraction (cooperative)
+    //   T2[v, r, q, k] = Sigma_l Phi(eta_q, l) * T1[v, r, l, k]
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Nq2 * p_Np1) {
+        const int v   = i / (p_Nq2 * p_Np1);
+        const int rem = i - v * p_Nq2 * p_Np1;
+        const int rq  = rem / p_Np1;
+        const int k   = rem % p_Np1;
+        const int r   = rq / p_Nq;
+        const int q   = rq % p_Nq;
+
+        double val = 0.0;
+        for (int l = 0; l < p_Np1; ++l)
+          val += Phi[q * p_Np1 + l] * s_T1[v * p_Nq * p_Np2 + r * p_Np2 + l * p_Np1 + k];
+        s_T2[i] = val;
+        i += p_Nq3;
+      }
+    }
+
+    // Step 3: Xi contraction (per-thread) + gradient computation + viscous flux
+    // s_Q, s_T1, s_T2 all remain readable from previous barriers
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      const int r = n / p_Nq2;
+      const int q = (n / p_Nq) % p_Nq;
+      const int p = n % p_Nq;
+
+      // Reconstruct conserved variables at this quad point
+      double uph[p_Nfields];
+      for (int v = 0; v < p_Nfields; ++v) {
+        double val = 0.0;
+        for (int k = 0; k < p_Np1; ++k)
+          val += Phi[p * p_Np1 + k] * s_T2[v * p_Nq2 * p_Np1 + r * p_Nq * p_Np1 + q * p_Np1 + k];
+        uph[v] = val;
+      }
+
+      // xi-gradient: dPhi in xi, Phi in eta and zeta (from s_T2)
+      double dxi[p_Nfields];
+      for (int v = 0; v < p_Nfields; ++v) {
+        double val = 0.0;
+        for (int k = 0; k < p_Np1; ++k)
+          val += dPhi[p * p_Np1 + k] * s_T2[v * p_Nq2 * p_Np1 + r * p_Nq * p_Np1 + q * p_Np1 + k];
+        dxi[v] = val;
+      }
+
+      // eta-gradient: Phi in xi, dPhi in eta (from s_T1), Phi in zeta
+      double deta[p_Nfields];
+      for (int v = 0; v < p_Nfields; ++v) {
+        // Redo eta contraction with dPhi, then xi contraction with Phi
+        double t2eta[p_Np1];
+        for (int k = 0; k < p_Np1; ++k) {
+          double val = 0.0;
+          for (int l = 0; l < p_Np1; ++l)
+            val += dPhi[q * p_Np1 + l] * s_T1[v * p_Nq * p_Np2 + r * p_Np2 + l * p_Np1 + k];
+          t2eta[k] = val;
+        }
+        double val = 0.0;
+        for (int k = 0; k < p_Np1; ++k)
+          val += Phi[p * p_Np1 + k] * t2eta[k];
+        deta[v] = val;
+      }
+
+      // zeta-gradient: Phi in xi, Phi in eta, dPhi in zeta (from s_Q)
+      double dzeta[p_Nfields];
+      for (int v = 0; v < p_Nfields; ++v) {
+        // Redo zeta contraction with dPhi, then eta with Phi, then xi with Phi
+        double t2z[p_Np1];
+        for (int k = 0; k < p_Np1; ++k) {
+          double val = 0.0;
+          for (int l = 0; l < p_Np1; ++l) {
+            double t1z = 0.0;
+            for (int m = 0; m < p_Np1; ++m)
+              t1z += dPhi[r * p_Np1 + m] * s_Q[v * p_Np + m * p_Np2 + l * p_Np1 + k];
+            val += Phi[q * p_Np1 + l] * t1z;
+          }
+          t2z[k] = val;
+        }
+        double val = 0.0;
+        for (int k = 0; k < p_Np1; ++k)
+          val += Phi[p * p_Np1 + k] * t2z[k];
+        dzeta[v] = val;
+      }
+
+      // Convert to physical-space gradients of conserved variables
+      // dq/dx = sx * dq/d(xi), etc.
+      double dcons_x[p_Nfields], dcons_y[p_Nfields], dcons_z[p_Nfields];
+      for (int v = 0; v < p_Nfields; ++v) {
+        dcons_x[v] = sx * dxi[v];
+        dcons_y[v] = sy * deta[v];
+        dcons_z[v] = sz * dzeta[v];
+      }
+
+      // Extract primitive variables
+      const double rho = uph[0];
+      const double inv_rho = 1.0 / rho;
+      const double uu = uph[1] * inv_rho;
+      const double vv = uph[2] * inv_rho;
+      const double ww = uph[3] * inv_rho;
+      const double q2 = uu * uu + vv * vv + ww * ww;
+      const double pp = (p_gamma - 1.0) * (uph[4] - 0.5 * rho * q2);
+      const double TT = pp * inv_rho;
+
+      // Convert conserved gradients to primitive gradients in each direction
+      double dprim_x[4], dprim_y[4], dprim_z[4];
+      conservedToPrimitiveGrad(rho, uu, vv, ww, TT, dcons_x, dprim_x);
+      conservedToPrimitiveGrad(rho, uu, vv, ww, TT, dcons_y, dprim_y);
+      conservedToPrimitiveGrad(rho, uu, vv, ww, TT, dcons_z, dprim_z);
+
+      // Assemble gradient arrays: dudx[3] = {du/dx, du/dy, du/dz}
+      const double dudx[3] = {dprim_x[0], dprim_y[0], dprim_z[0]};
+      const double dvdx[3] = {dprim_x[1], dprim_y[1], dprim_z[1]};
+      const double dwdx[3] = {dprim_x[2], dprim_y[2], dprim_z[2]};
+      const double dTdx[3] = {dprim_x[3], dprim_y[3], dprim_z[3]};
+
+      const double kappa = mu * p_gamma / ((p_gamma - 1.0) * Pr);
+
+      double fvx[p_Nfields], fvy[p_Nfields], fvz[p_Nfields];
+      viscousFlux(rho, uu, vv, ww, dudx, dvdx, dwdx, dTdx, mu, kappa, fvx, fvy, fvz);
+
+      for (int v = 0; v < p_Nfields; ++v) {
+        s_Fvx[v * p_Nq3 + n] = fvx[v];
+        s_Fvy[v * p_Nq3 + n] = fvy[v];
+        s_Fvz[v * p_Nq3 + n] = fvz[v];
+      }
+    }
+
+    // ================================================================
+    // Phase 2: Backward transform (viscous flux -> RHS)
+    // Same structure as inviscid: x, y, z directions processed sequentially.
+    // Sign: RHS -= s_d * vol  (IBP of -div(Fv) gives -integral Fv.grad(phi) dV)
+    // ================================================================
+
+    // ---- X-flux: dPhi in xi, Phi in eta, Phi in zeta ----
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Nq2 * p_Np1) {
+        const int v   = i / (p_Nq2 * p_Np1);
+        const int rem = i - v * p_Nq2 * p_Np1;
+        const int rq  = rem / p_Np1;
+        const int k   = rem % p_Np1;
+        const int r   = rq / p_Nq;
+        const int q   = rq % p_Nq;
+
+        double val = 0.0;
+        for (int pp = 0; pp < p_Nq; ++pp)
+          val += wq[pp] * dPhi[pp * p_Np1 + k] * s_Fvx[v * p_Nq3 + r * p_Nq2 + q * p_Nq + pp];
+        s_T2[i] = val;
+        i += p_Nq3;
+      }
+    }
+
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      if (n < p_Np) {
+        const int m = n / p_Np2;
+        const int l = (n / p_Np1) % p_Np1;
+        const int k = n % p_Np1;
+
+        for (int v = 0; v < p_Nfields; ++v) {
+          double vol = 0.0;
+          for (int rr = 0; rr < p_Nq; ++rr) {
+            double B = 0.0;
+            for (int qq = 0; qq < p_Nq; ++qq)
+              B += wq[qq] * Phi[qq * p_Np1 + l]
+                 * s_T2[v * p_Nq2 * p_Np1 + rr * p_Nq * p_Np1 + qq * p_Np1 + k];
+            vol += wq[rr] * Phi[rr * p_Np1 + m] * B;
+          }
+          RHS[e * p_Nfields * p_Np + v * p_Np + n] -= sx * vol;
+        }
+      }
+    }
+
+    // ---- Y-flux: Phi in xi, dPhi in eta, Phi in zeta ----
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Nq2 * p_Np1) {
+        const int v   = i / (p_Nq2 * p_Np1);
+        const int rem = i - v * p_Nq2 * p_Np1;
+        const int rq  = rem / p_Np1;
+        const int k   = rem % p_Np1;
+        const int r   = rq / p_Nq;
+        const int q   = rq % p_Nq;
+
+        double val = 0.0;
+        for (int pp = 0; pp < p_Nq; ++pp)
+          val += wq[pp] * Phi[pp * p_Np1 + k] * s_Fvy[v * p_Nq3 + r * p_Nq2 + q * p_Nq + pp];
+        s_T2[i] = val;
+        i += p_Nq3;
+      }
+    }
+
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      if (n < p_Np) {
+        const int m = n / p_Np2;
+        const int l = (n / p_Np1) % p_Np1;
+        const int k = n % p_Np1;
+
+        for (int v = 0; v < p_Nfields; ++v) {
+          double vol = 0.0;
+          for (int rr = 0; rr < p_Nq; ++rr) {
+            double B = 0.0;
+            for (int qq = 0; qq < p_Nq; ++qq)
+              B += wq[qq] * dPhi[qq * p_Np1 + l]
+                 * s_T2[v * p_Nq2 * p_Np1 + rr * p_Nq * p_Np1 + qq * p_Np1 + k];
+            vol += wq[rr] * Phi[rr * p_Np1 + m] * B;
+          }
+          RHS[e * p_Nfields * p_Np + v * p_Np + n] -= sy * vol;
+        }
+      }
+    }
+
+    // ---- Z-flux: Phi in xi, Phi in eta, dPhi in zeta ----
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      int i = n;
+      while (i < p_Nfields * p_Nq2 * p_Np1) {
+        const int v   = i / (p_Nq2 * p_Np1);
+        const int rem = i - v * p_Nq2 * p_Np1;
+        const int rq  = rem / p_Np1;
+        const int k   = rem % p_Np1;
+        const int r   = rq / p_Nq;
+        const int q   = rq % p_Nq;
+
+        double val = 0.0;
+        for (int pp = 0; pp < p_Nq; ++pp)
+          val += wq[pp] * Phi[pp * p_Np1 + k] * s_Fvz[v * p_Nq3 + r * p_Nq2 + q * p_Nq + pp];
+        s_T2[i] = val;
+        i += p_Nq3;
+      }
+    }
+
+    for (int n = 0; n < p_Nq3; ++n; @inner) {
+      if (n < p_Np) {
+        const int m = n / p_Np2;
+        const int l = (n / p_Np1) % p_Np1;
+        const int k = n % p_Np1;
+
+        for (int v = 0; v < p_Nfields; ++v) {
+          double vol = 0.0;
+          for (int rr = 0; rr < p_Nq; ++rr) {
+            double B = 0.0;
+            for (int qq = 0; qq < p_Nq; ++qq)
+              B += wq[qq] * Phi[qq * p_Np1 + l]
+                 * s_T2[v * p_Nq2 * p_Np1 + rr * p_Nq * p_Np1 + qq * p_Np1 + k];
+            vol += wq[rr] * dPhi[rr * p_Np1 + m] * B;
+          }
+          RHS[e * p_Nfields * p_Np + v * p_Np + n] -= sz * vol;
+        }
+      }
+    }
+  }
+}

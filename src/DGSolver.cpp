@@ -12,10 +12,12 @@
 DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
                    double xmin_, double xmax_, double ymin_, double ymax_,
                    double zmin_, double zmax_,
-                   const std::string& deviceMode)
+                   const std::string& deviceMode,
+                   double mu, double Pr, double sipC)
     : Nx(Nx_), Ny(Ny_), Nz(Nz_), N(N_),
       xmin(xmin_), xmax(xmax_), ymin(ymin_), ymax(ymax_),
-      zmin(zmin_), zmax(zmax_) {
+      zmin(zmin_), zmax(zmax_),
+      mu_(mu), Pr_(Pr), sipC_(sipC), viscous_(mu > 0.0) {
     Np1 = N + 1;
     Np2 = Np1 * Np1;
     Np = Np1 * Np1 * Np1;
@@ -37,12 +39,16 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
     // Modal basis at element boundaries
     PhiL.resize(Np1);
     PhiR.resize(Np1);
+    dPhiL.resize(Np1);
+    dPhiR.resize(Np1);
     for (int k = 0; k < Np1; ++k) {
         double phi, dphi;
         basis::legendreNorm(k, -1.0, phi, dphi);
         PhiL[k] = phi;
+        dPhiL[k] = dphi;
         basis::legendreNorm(k, 1.0, phi, dphi);
         PhiR[k] = phi;
+        dPhiR[k] = dphi;
     }
 
     // Host arrays
@@ -62,11 +68,13 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
     o_k3   = device.malloc<double>(totalDOF);
     o_k4   = device.malloc<double>(totalDOF);
 
-    o_Phi  = device.malloc<double>(Nq * Np1);
-    o_dPhi = device.malloc<double>(Nq * Np1);
-    o_PhiL = device.malloc<double>(Np1);
-    o_PhiR = device.malloc<double>(Np1);
-    o_wq   = device.malloc<double>(Nq);
+    o_Phi   = device.malloc<double>(Nq * Np1);
+    o_dPhi  = device.malloc<double>(Nq * Np1);
+    o_PhiL  = device.malloc<double>(Np1);
+    o_PhiR  = device.malloc<double>(Np1);
+    o_dPhiL = device.malloc<double>(Np1);
+    o_dPhiR = device.malloc<double>(Np1);
+    o_wq    = device.malloc<double>(Nq);
     o_elemMaxS = device.malloc<double>(Nelements);
 
     // Copy constant data to device
@@ -74,6 +82,8 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
     o_dPhi.copyFrom(dPhi.data());
     o_PhiL.copyFrom(PhiL.data());
     o_PhiR.copyFrom(PhiR.data());
+    o_dPhiL.copyFrom(dPhiL.data());
+    o_dPhiR.copyFrom(dPhiR.data());
     o_wq.copyFrom(weights_q.data());
 
     // Build OKL kernels with compile-time defines
@@ -98,6 +108,10 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
     volumeK       = device.buildKernel(oklDir + "volumeKernel.okl", "volumeKernel", props);
     surfaceK      = device.buildKernel(oklDir + "surfaceKernel.okl", "surfaceKernel", props);
     maxWavespeedK = device.buildKernel(oklDir + "maxWavespeedKernel.okl", "maxWavespeedKernel", props);
+    if (viscous_) {
+        viscousVolumeK  = device.buildKernel(oklDir + "viscousVolumeKernel.okl", "viscousVolumeKernel", props);
+        viscousSurfaceK = device.buildKernel(oklDir + "viscousSurfaceKernel.okl", "viscousSurfaceKernel", props);
+    }
     zeroK         = device.buildKernel(oklDir + "rkKernels.okl", "zeroKernel", props);
     rkStageK      = device.buildKernel(oklDir + "rkKernels.okl", "rkStageKernel", props);
     rkFinalK      = device.buildKernel(oklDir + "rkKernels.okl", "rkFinalKernel", props);
@@ -198,6 +212,18 @@ void DGSolver::computeRHS() {
     timers.tick("surface");
     surfaceK(Nelements, Nx, Ny, Nz, sx, sy, sz, o_Q, o_Phi, o_PhiL, o_PhiR, o_wq, o_RHS);
     timers.tock("surface");
+
+    if (viscous_) {
+        timers.tick("viscousVolume");
+        viscousVolumeK(Nelements, sx, sy, sz, mu_, Pr_,
+                       o_Q, o_Phi, o_dPhi, o_wq, o_RHS);
+        timers.tock("viscousVolume");
+
+        timers.tick("viscousSurface");
+        viscousSurfaceK(Nelements, Nx, Ny, Nz, sx, sy, sz, mu_, Pr_, sipC_,
+                        o_Q, o_Phi, o_dPhi, o_PhiL, o_PhiR, o_dPhiL, o_dPhiR, o_wq, o_RHS);
+        timers.tock("viscousSurface");
+    }
 }
 
 void DGSolver::timeStep(double dt) {
@@ -255,6 +281,14 @@ void DGSolver::run(double T, double CFL) {
     while (t < T - 1e-14) {
         double S = maxWavespeed();
         double dt = CFL * h / (S * (2.0 * N + 1.0));
+        if (viscous_) {
+            double nu = mu_;  // kinematic viscosity (rho_ref ~ 1)
+            double dt_visc = CFL * h * h / (nu * (2.0 * N + 1.0) * (2.0 * N + 1.0));
+            // SIP penalty CFL constraint: penalty eigenvalue ~ sipC * (N+1)^4 / h^2
+            double Np1d = (double)Np1;
+            double dt_sip = CFL * h * h / (sipC_ * Np1d * Np1d * Np1d * Np1d);
+            dt = std::min(dt, std::min(dt_visc, dt_sip));
+        }
         if (t + dt > T) dt = T - t;
 
         timeStep(dt);
