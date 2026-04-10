@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <string>
 #include <fstream>
+#include <sstream>
+#include <unordered_map>
 
 // Isentropic vortex parameters
 static constexpr double gamma_ = 1.4;
@@ -97,29 +99,72 @@ static void tgvInit(double x, double y, double z, double V0, double rho0,
     q[4] = E;
 }
 
-int main(int argc, char* argv[]) {
-    int Nx = 8, Ny = 8, Nz = 1;
-    std::string deviceMode = "{mode: 'Serial'}";
-    std::string testCase = "vortex";
-
-    if (argc > 1) Nx = std::atoi(argv[1]);
-    if (argc > 2) Ny = std::atoi(argv[2]);
-    if (argc > 3) Nz = std::atoi(argv[3]);
-    for (int i = 4; i < argc; ++i) {
-        std::string arg(argv[i]);
-        if (arg == "CUDA")
-            deviceMode = "{mode: 'CUDA', device_id: 0}";
-        else if (arg == "tgv" || arg == "viscous" || arg == "vortex")
-            testCase = arg;
-        else
-            deviceMode = "{mode: '" + arg + "'}";
+// Parse a two-column input file into a key-value map.
+// Lines starting with '#' or empty lines are skipped.
+static std::unordered_map<std::string,std::string> readInputFile(const std::string& filename) {
+    std::unordered_map<std::string,std::string> params;
+    std::ifstream fin(filename);
+    if (!fin.is_open()) {
+        std::fprintf(stderr, "Warning: could not open '%s', using defaults\n", filename.c_str());
+        return params;
     }
+    std::string line;
+    while (std::getline(fin, line)) {
+        // strip leading whitespace
+        auto pos = line.find_first_not_of(" \t");
+        if (pos == std::string::npos) continue;
+        line = line.substr(pos);
+        if (line[0] == '#') continue;
 
-    std::printf("%s\n", deviceMode.c_str());
+        std::istringstream iss(line);
+        std::string key, value;
+        if (iss >> key >> value)
+            params[key] = value;
+    }
+    return params;
+}
 
-    int N = 3;
-    double CFL = 0.1;
-    double Pr = 0.72;
+static int getInt(const std::unordered_map<std::string,std::string>& p,
+                  const std::string& key, int def) {
+    auto it = p.find(key);
+    return (it != p.end()) ? std::atoi(it->second.c_str()) : def;
+}
+
+static double getDouble(const std::unordered_map<std::string,std::string>& p,
+                        const std::string& key, double def) {
+    auto it = p.find(key);
+    return (it != p.end()) ? std::atof(it->second.c_str()) : def;
+}
+
+static std::string getString(const std::unordered_map<std::string,std::string>& p,
+                             const std::string& key, const std::string& def) {
+    auto it = p.find(key);
+    return (it != p.end()) ? it->second : def;
+}
+
+int main(int argc, char* argv[]) {
+    std::string inputFile = "dg.input";
+    if (argc > 1) inputFile = argv[1];
+
+    auto params = readInputFile(inputFile);
+
+    std::string testCase   = getString(params, "case", "vortex");
+    std::string deviceName = getString(params, "device", "Serial");
+    int Nx  = getInt(params, "Nx", 8);
+    int Ny  = getInt(params, "Ny", 8);
+    int Nz  = getInt(params, "Nz", 1);
+    int N   = getInt(params, "N", 3);
+    double CFL = getDouble(params, "CFL", 0.1);
+    double Pr  = getDouble(params, "Pr", 0.72);
+
+    std::string deviceMode;
+    if (deviceName == "CUDA")
+        deviceMode = "{mode: 'CUDA', device_id: 0}";
+    else
+        deviceMode = "{mode: '" + deviceName + "'}";
+
+    std::printf("Input: %s\n", inputFile.c_str());
+    std::printf("Device: %s\n", deviceMode.c_str());
 
     if (testCase == "vortex") {
         // ============================================================
@@ -128,7 +173,7 @@ int main(int argc, char* argv[]) {
         double xmin = 0.0, xmax = 10.0;
         double ymin = 0.0, ymax = 10.0;
         double zmin = 0.0, zmax = 10.0;
-        double T_final = 2.0;
+        double T_final = getDouble(params, "T_final", 2.0);
 
         std::printf("3D DG Euler Solver — Isentropic Vortex (OCCA)\n");
         std::printf("  Nx=%d, Ny=%d, Nz=%d, N=%d\n", Nx, Ny, Nz, N);
@@ -168,19 +213,19 @@ int main(int argc, char* argv[]) {
         // ============================================================
         // Standard Taylor-Green Vortex: Re=1600, M=0.08
         // ============================================================
-        double Re = 1600.0;
-        double M  = 0.08;
-        double V0 = 1.0;
-        double rho0 = 1.0;
-        double p0 = rho0 * V0 * V0 / (gamma_ * M * M);
-        double mu = rho0 * V0 / Re;
-        double sipC = 500.0;
+        double Re  = getDouble(params, "Re", 1600.0);
+        double M   = getDouble(params, "M", 0.08);
+        double V0  = getDouble(params, "V0", 1.0);
+        double rho0 = getDouble(params, "rho0", 1.0);
+        double p0  = rho0 * V0 * V0 / (gamma_ * M * M);
+        double mu  = rho0 * V0 / Re;
+        double sipC = getDouble(params, "sipC", 500.0);
 
         double xmin = 0.0, xmax = 2.0 * M_PI;
         double ymin = 0.0, ymax = 2.0 * M_PI;
         double zmin = 0.0, zmax = 2.0 * M_PI;
-        double T_final = 20.0;
-        double t_dump = 0.1;  // diagnostic output interval
+        double T_final = getDouble(params, "T_final", 20.0);
+        double t_dump  = getDouble(params, "t_dump", 0.1);
 
         std::printf("3D DG Navier-Stokes — Taylor-Green Vortex (OCCA)\n");
         std::printf("  Nx=%d, Ny=%d, Nz=%d, N=%d\n", Nx, Ny, Nz, N);
@@ -265,16 +310,16 @@ int main(int argc, char* argv[]) {
         // ============================================================
         // Viscous convergence test: low-Mach TGV on [0, 2*pi]^3
         // ============================================================
-        double Re = 100.0;
+        double Re   = getDouble(params, "Re", 100.0);
         double L_ref = 1.0;
-        double nu = tgv_U0 * L_ref / Re;
-        double mu = tgv_rho0 * nu;
-        double sipC = 500.0;
+        double nu   = tgv_U0 * L_ref / Re;
+        double mu   = tgv_rho0 * nu;
+        double sipC = getDouble(params, "sipC", 500.0);
 
         double xmin = 0.0, xmax = 2.0 * M_PI;
         double ymin = 0.0, ymax = 2.0 * M_PI;
         double zmin = 0.0, zmax = 2.0 * M_PI;
-        double T_final = 0.1;
+        double T_final = getDouble(params, "T_final", 0.1);
 
         std::printf("3D DG Navier-Stokes — Viscous Convergence Test (SIP, OCCA)\n");
         std::printf("  Nx=%d, Ny=%d, Nz=%d, N=%d\n", Nx, Ny, Nz, N);
