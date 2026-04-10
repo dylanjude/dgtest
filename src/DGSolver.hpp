@@ -76,4 +76,10 @@ public:
 
     // Compute L2 error against exact solution (host-side)
     double computeL2Error(StateFunc exact, int var = 0);
+
+    // Compute volume-averaged kinetic energy: (1/Omega) * integral 0.5*rho*(u^2+v^2+w^2) dV
+    double computeKineticEnergy();
+
+    // Compute volume-averaged enstrophy: (1/Omega) * integral |omega|^2 dV
+    double computeEnstrophy();
 };

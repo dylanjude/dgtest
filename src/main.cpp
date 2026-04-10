@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <fstream>
 
 // Isentropic vortex parameters
 static constexpr double gamma_ = 1.4;
@@ -75,40 +76,52 @@ static void tgvExact(double x, double y, double z, double t, double nu, double* 
     q[4] = E;
 }
 
+// Standard Taylor-Green vortex initial condition (compressible)
+// Domain: [0, 2*pi]^3, periodic BCs
+static void tgvInit(double x, double y, double z, double V0, double rho0,
+                    double p0, double* q) {
+    double u =  V0 * std::sin(x) * std::cos(y) * std::cos(z);
+    double v = -V0 * std::cos(x) * std::sin(y) * std::cos(z);
+    double w =  0.0;
+
+    double p = p0 + rho0 * V0 * V0 / 16.0
+               * (std::cos(2.0 * x) + std::cos(2.0 * y))
+               * (std::cos(2.0 * z) + 2.0);
+
+    double E = p / (gamma_ - 1.0) + 0.5 * rho0 * (u * u + v * v + w * w);
+
+    q[0] = rho0;
+    q[1] = rho0 * u;
+    q[2] = rho0 * v;
+    q[3] = rho0 * w;
+    q[4] = E;
+}
+
 int main(int argc, char* argv[]) {
     int Nx = 8, Ny = 8, Nz = 1;
     std::string deviceMode = "{mode: 'Serial'}";
-    double mu = 0.0;
-    double Pr = 0.72;
+    std::string testCase = "vortex";
 
     if (argc > 1) Nx = std::atoi(argv[1]);
     if (argc > 2) Ny = std::atoi(argv[2]);
     if (argc > 3) Nz = std::atoi(argv[3]);
-    if (argc > 4){
-      if(std::string(argv[4])=="CUDA")
-	deviceMode = "{mode: 'CUDA', device_id: 0}";
-      else if(std::string(argv[4])=="viscous")
-	mu = -1.0;  // sentinel: set below based on Re
-      else
-	deviceMode = "{mode: '" + std::string(argv[4]) + "'}";
+    for (int i = 4; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if (arg == "CUDA")
+            deviceMode = "{mode: 'CUDA', device_id: 0}";
+        else if (arg == "tgv" || arg == "viscous" || arg == "vortex")
+            testCase = arg;
+        else
+            deviceMode = "{mode: '" + arg + "'}";
     }
-    if (argc > 5) {
-      if(std::string(argv[5])=="viscous")
-	mu = -1.0;
-      else if(std::string(argv[5])=="CUDA")
-	deviceMode = "{mode: 'CUDA', device_id: 0}";
-      else
-	deviceMode = "{mode: '" + std::string(argv[5]) + "'}";
-    }
-
-    bool viscous = (mu < 0.0);
 
     std::printf("%s\n", deviceMode.c_str());
 
     int N = 3;
     double CFL = 0.1;
+    double Pr = 0.72;
 
-    if (!viscous) {
+    if (testCase == "vortex") {
         // ============================================================
         // Inviscid: Isentropic vortex on [0,10]^3
         // ============================================================
@@ -150,14 +163,111 @@ int main(int argc, char* argv[]) {
 
         double h = (xmax - xmin) / Nx;
         std::printf("\n  h = %.4f, expected O(h^%d) = O(%.2e)\n", h, N + 1, std::pow(h, N + 1));
-    } else {
+
+    } else if (testCase == "tgv") {
         // ============================================================
-        // Viscous: Taylor-Green vortex on [0, 2*pi]^3
+        // Standard Taylor-Green Vortex: Re=1600, M=0.08
+        // ============================================================
+        double Re = 1600.0;
+        double M  = 0.08;
+        double V0 = 1.0;
+        double rho0 = 1.0;
+        double p0 = rho0 * V0 * V0 / (gamma_ * M * M);
+        double mu = rho0 * V0 / Re;
+        double sipC = 10.0;
+
+        double xmin = 0.0, xmax = 2.0 * M_PI;
+        double ymin = 0.0, ymax = 2.0 * M_PI;
+        double zmin = 0.0, zmax = 2.0 * M_PI;
+        double T_final = 20.0;
+        double t_dump = 0.1;  // diagnostic output interval
+
+        std::printf("3D DG Navier-Stokes — Taylor-Green Vortex (OCCA)\n");
+        std::printf("  Nx=%d, Ny=%d, Nz=%d, N=%d\n", Nx, Ny, Nz, N);
+        std::printf("  Domain: [0, 2pi]^3\n");
+        std::printf("  Re = %.1f, M = %.4f, V0 = %.1f\n", Re, M, V0);
+        std::printf("  rho0 = %.1f, p0 = %.4f, mu = %.6e\n", rho0, p0, mu);
+        std::printf("  Pr = %.2f, sipC = %.1f\n", Pr, sipC);
+        std::printf("  T_final = %.2f, CFL = %.3f\n", T_final, CFL);
+
+        DGSolver solver(Nx, Ny, Nz, N, xmin, xmax, ymin, ymax, zmin, zmax,
+                        deviceMode, mu, Pr, sipC);
+
+        solver.setInitialCondition([&](double x, double y, double z, double* q) {
+            tgvInit(x, y, z, V0, rho0, p0, q);
+        });
+
+        // Open diagnostics file
+        std::ofstream fout("tgv_diagnostics.dat");
+        fout << "# Taylor-Green Vortex: Re=" << Re << " M=" << M
+             << " Nx=" << Nx << " Ny=" << Ny << " Nz=" << Nz << " N=" << N << "\n";
+        fout << "# time  -dEk/dt  enstrophy_dissipation\n";
+        fout.precision(12);
+        fout << std::scientific;
+
+        // Custom time loop with periodic diagnostics
+        double t = 0.0;
+        int step = 0;
+        double h = std::min({solver.dx, solver.dy, solver.dz});
+        double t_next_dump = 0.0;
+        double Ek_prev = solver.computeKineticEnergy();
+        double t_prev = 0.0;
+
+        // Write initial diagnostics
+        double enst0 = solver.computeEnstrophy();
+        double eps_enst0 = 2.0 * mu / rho0 * enst0;
+        fout << t << "  " << 0.0 << "  " << eps_enst0 << "\n";
+        fout.flush();
+        std::printf("  t = %8.4f  -dEk/dt = %12.6e  enst_diss = %12.6e\n", t, 0.0, eps_enst0);
+
+        t_next_dump += t_dump;
+
+        while (t < T_final - 1e-14) {
+            double S = solver.maxWavespeed();
+            double dt = CFL * h / (S * (2.0 * N + 1.0));
+            double nu = mu / rho0;
+            double dt_visc = CFL * h * h / (nu * (2.0 * N + 1.0) * (2.0 * N + 1.0));
+            double Np1d = (double)(N + 1);
+            double dt_sip = CFL * h * h / (sipC * Np1d * Np1d * Np1d * Np1d);
+            dt = std::min(dt, std::min(dt_visc, dt_sip));
+            if (t + dt > T_final) dt = T_final - t;
+
+            solver.timeStep(dt);
+            t += dt;
+            step++;
+
+            if (step % 100 == 0)
+                std::printf("  step %d, t = %.6e, dt = %.6e\n", step, t, dt);
+
+            if (t >= t_next_dump - 1e-14 || t >= T_final - 1e-14) {
+                double Ek = solver.computeKineticEnergy();
+                double eps_Ek = -(Ek - Ek_prev) / (t - t_prev);
+                double enst = solver.computeEnstrophy();
+                double eps_enst = 2.0 * mu / rho0 * enst;
+
+                fout << t << "  " << eps_Ek << "  " << eps_enst << "\n";
+                fout.flush();
+                std::printf("  t = %8.4f  -dEk/dt = %12.6e  enst_diss = %12.6e\n",
+                            t, eps_Ek, eps_enst);
+
+                Ek_prev = Ek;
+                t_prev = t;
+                t_next_dump += t_dump;
+            }
+        }
+
+        std::printf("  Finished: %d steps, t = %.10e\n", step, t);
+        std::printf("  Diagnostics written to tgv_diagnostics.dat\n");
+        solver.timers.summary();
+
+    } else if (testCase == "viscous") {
+        // ============================================================
+        // Viscous convergence test: low-Mach TGV on [0, 2*pi]^3
         // ============================================================
         double Re = 100.0;
-        double L_ref = 1.0;  // reference length = 1/(2*pi) * domain size
+        double L_ref = 1.0;
         double nu = tgv_U0 * L_ref / Re;
-        mu = tgv_rho0 * nu;
+        double mu = tgv_rho0 * nu;
         double sipC = 10.0;
 
         double xmin = 0.0, xmax = 2.0 * M_PI;
@@ -165,7 +275,7 @@ int main(int argc, char* argv[]) {
         double zmin = 0.0, zmax = 2.0 * M_PI;
         double T_final = 0.1;
 
-        std::printf("3D DG Navier-Stokes Solver — Taylor-Green Vortex (SIP, OCCA)\n");
+        std::printf("3D DG Navier-Stokes — Viscous Convergence Test (SIP, OCCA)\n");
         std::printf("  Nx=%d, Ny=%d, Nz=%d, N=%d\n", Nx, Ny, Nz, N);
         std::printf("  Domain: [0, 2pi]^3\n");
         std::printf("  Re = %.1f, mu = %.6e, Pr = %.2f, sipC = %.1f\n", Re, mu, Pr, sipC);

@@ -368,3 +368,205 @@ double DGSolver::computeL2Error(StateFunc exact, int var) {
     }
     return std::sqrt(err2);
 }
+
+double DGSolver::computeKineticEnergy() {
+    o_Q.copyTo(Q.data());
+
+    double Ek = 0.0;
+    std::vector<double> temp1(Nq * Np2);
+    std::vector<double> temp2(Nq2 * Np1);
+
+    for (int ez = 0; ez < Nz; ++ez) {
+      for (int ey = 0; ey < Ny; ++ey) {
+        for (int ex = 0; ex < Nx; ++ex) {
+
+          // Forward transform all 4 needed variables (rho, ru, rv, rw)
+          double vals[4][Nq * Nq * Nq]; // max Nq3 values per var
+          for (int v = 0; v < 4; ++v) {
+            for (int r = 0; r < Nq; ++r)
+              for (int lk = 0; lk < Np2; ++lk) {
+                double s = 0.0;
+                for (int m = 0; m < Np1; ++m)
+                  s += Phi[r * Np1 + m] * Q[idx(ex, ey, ez, v, m, lk / Np1, lk % Np1)];
+                temp1[r * Np2 + lk] = s;
+              }
+            for (int r = 0; r < Nq; ++r)
+              for (int q = 0; q < Nq; ++q)
+                for (int k = 0; k < Np1; ++k) {
+                  double s = 0.0;
+                  for (int l = 0; l < Np1; ++l)
+                    s += Phi[q * Np1 + l] * temp1[r * Np2 + l * Np1 + k];
+                  temp2[(r * Nq + q) * Np1 + k] = s;
+                }
+            for (int r = 0; r < Nq; ++r)
+              for (int q = 0; q < Nq; ++q)
+                for (int p = 0; p < Nq; ++p) {
+                  double s = 0.0;
+                  for (int k = 0; k < Np1; ++k)
+                    s += Phi[p * Np1 + k] * temp2[(r * Nq + q) * Np1 + k];
+                  vals[v][r * Nq2 + q * Nq + p] = s;
+                }
+          }
+
+          // Integrate 0.5 * rho * (u^2 + v^2 + w^2)
+          for (int r = 0; r < Nq; ++r)
+            for (int q = 0; q < Nq; ++q)
+              for (int p = 0; p < Nq; ++p) {
+                int n = r * Nq2 + q * Nq + p;
+                double rho = vals[0][n];
+                double ru = vals[1][n], rv = vals[2][n], rw = vals[3][n];
+                double w = weights_q[p] * weights_q[q] * weights_q[r] * (dx * dy * dz / 8.0);
+                Ek += 0.5 * (ru * ru + rv * rv + rw * rw) / rho * w;
+              }
+        }
+      }
+    }
+
+    double Omega = (xmax - xmin) * (ymax - ymin) * (zmax - zmin);
+    return Ek / Omega;
+}
+
+double DGSolver::computeEnstrophy() {
+    o_Q.copyTo(Q.data());
+
+    double enstrophy = 0.0;
+    std::vector<double> temp1(Nq * Np2);
+    std::vector<double> temp2(Nq2 * Np1);
+
+    double sx = 2.0 / dx, sy = 2.0 / dy, sz = 2.0 / dz;
+
+    for (int ez = 0; ez < Nz; ++ez) {
+      for (int ey = 0; ey < Ny; ++ey) {
+        for (int ex = 0; ex < Nx; ++ex) {
+
+          // Forward transform vars 0-3 to get values at quad points
+          // Also store intermediate arrays for gradient computation
+          // temp1_store[v][r*Np2+lk] = zeta contraction with Phi
+          // temp2_store[v][(r*Nq+q)*Np1+k] = eta contraction with Phi
+          double val_store[4][Nq * Nq * Nq];
+          double t1_store[4][Nq * Np1 * Np1];  // Nq*Np2
+          double t2_store[4][Nq * Nq * Np1];   // Nq2*Np1
+
+          for (int v = 0; v < 4; ++v) {
+            // Step 1: zeta contraction
+            for (int r = 0; r < Nq; ++r)
+              for (int lk = 0; lk < Np2; ++lk) {
+                double s = 0.0;
+                for (int m = 0; m < Np1; ++m)
+                  s += Phi[r * Np1 + m] * Q[idx(ex, ey, ez, v, m, lk / Np1, lk % Np1)];
+                temp1[r * Np2 + lk] = s;
+                t1_store[v][r * Np2 + lk] = s;
+              }
+
+            // Step 2: eta contraction
+            for (int r = 0; r < Nq; ++r)
+              for (int q = 0; q < Nq; ++q)
+                for (int k = 0; k < Np1; ++k) {
+                  double s = 0.0;
+                  for (int l = 0; l < Np1; ++l)
+                    s += Phi[q * Np1 + l] * temp1[r * Np2 + l * Np1 + k];
+                  temp2[(r * Nq + q) * Np1 + k] = s;
+                  t2_store[v][(r * Nq + q) * Np1 + k] = s;
+                }
+
+            // Step 3: xi contraction -> values
+            for (int r = 0; r < Nq; ++r)
+              for (int q = 0; q < Nq; ++q)
+                for (int p = 0; p < Nq; ++p) {
+                  double s = 0.0;
+                  for (int k = 0; k < Np1; ++k)
+                    s += Phi[p * Np1 + k] * temp2[(r * Nq + q) * Np1 + k];
+                  val_store[v][r * Nq2 + q * Nq + p] = s;
+                }
+          }
+
+          // At each quad point, compute gradients and vorticity
+          for (int r = 0; r < Nq; ++r)
+            for (int q = 0; q < Nq; ++q)
+              for (int p = 0; p < Nq; ++p) {
+                int n = r * Nq2 + q * Nq + p;
+
+                // Compute reference-space gradients of conserved vars 0-3
+                double dxi[4], deta[4], dzeta[4];
+                for (int v = 0; v < 4; ++v) {
+                  // dxi: dPhi in xi on t2_store
+                  double s = 0.0;
+                  for (int k = 0; k < Np1; ++k)
+                    s += dPhi[p * Np1 + k] * t2_store[v][(r * Nq + q) * Np1 + k];
+                  dxi[v] = s;
+
+                  // deta: dPhi in eta on t1_store, then Phi in xi
+                  double t2eta;
+                  {
+                    double tmp[Np1];
+                    for (int k = 0; k < Np1; ++k) {
+                      double ss = 0.0;
+                      for (int l = 0; l < Np1; ++l)
+                        ss += dPhi[q * Np1 + l] * t1_store[v][r * Np2 + l * Np1 + k];
+                      tmp[k] = ss;
+                    }
+                    double ss = 0.0;
+                    for (int k = 0; k < Np1; ++k)
+                      ss += Phi[p * Np1 + k] * tmp[k];
+                    t2eta = ss;
+                  }
+                  deta[v] = t2eta;
+
+                  // dzeta: dPhi in zeta on Q, then Phi in eta, then Phi in xi
+                  {
+                    double tmp[Np1];
+                    for (int k = 0; k < Np1; ++k) {
+                      double ss = 0.0;
+                      for (int l = 0; l < Np1; ++l) {
+                        double t1z = 0.0;
+                        for (int m = 0; m < Np1; ++m)
+                          t1z += dPhi[r * Np1 + m] * Q[idx(ex, ey, ez, v, m, l, k)];
+                        ss += Phi[q * Np1 + l] * t1z;
+                      }
+                      tmp[k] = ss;
+                    }
+                    double ss = 0.0;
+                    for (int k = 0; k < Np1; ++k)
+                      ss += Phi[p * Np1 + k] * tmp[k];
+                    dzeta[v] = ss;
+                  }
+                }
+
+                // Physical-space gradients
+                double drho_dx = sx * dxi[0], drho_dy = sy * deta[0], drho_dz = sz * dzeta[0];
+                double dru_dx  = sx * dxi[1], dru_dy  = sy * deta[1], dru_dz  = sz * dzeta[1];
+                double drv_dx  = sx * dxi[2], drv_dy  = sy * deta[2], drv_dz  = sz * dzeta[2];
+                double drw_dx  = sx * dxi[3], drw_dy  = sy * deta[3];
+
+                // Primitive variables
+                double rho = val_store[0][n];
+                double inv_rho = 1.0 / rho;
+                double u = val_store[1][n] * inv_rho;
+                double v = val_store[2][n] * inv_rho;
+                double w = val_store[3][n] * inv_rho;
+
+                // Velocity gradients: du/dx = (d(ru)/dx - u*drho/dx) / rho
+                double du_dx = (dru_dx - u * drho_dx) * inv_rho;
+                double du_dy = (dru_dy - u * drho_dy) * inv_rho;
+                double du_dz = (dru_dz - u * drho_dz) * inv_rho;
+                double dv_dx = (drv_dx - v * drho_dx) * inv_rho;
+                double dv_dy = (drv_dy - v * drho_dy) * inv_rho;
+                double dv_dz = (drv_dz - v * drho_dz) * inv_rho;
+                double dw_dx = (drw_dx - w * drho_dx) * inv_rho;
+                double dw_dy = (drw_dy - w * drho_dy) * inv_rho;
+
+                // Vorticity: omega = curl(u)
+                double ox = dw_dy - dv_dz;
+                double oy = du_dz - dw_dx;
+                double oz = dv_dx - du_dy;
+
+                double wt = weights_q[p] * weights_q[q] * weights_q[r] * (dx * dy * dz / 8.0);
+                enstrophy += (ox * ox + oy * oy + oz * oz) * wt;
+              }
+        }
+      }
+    }
+
+    double Omega = (xmax - xmin) * (ymax - ymin) * (zmax - zmin);
+    return enstrophy / Omega;
+}
