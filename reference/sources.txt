@@ -1,0 +1,31 @@
+TGV_Re1600.dat
+==============
+Incompressible DNS of the Taylor-Green Vortex at Re=1600.
+512^3 pseudo-spectral (Incompact3d), domain [0, 2*pi]^3.
+
+Source: Zenodo dataset
+  https://zenodo.org/record/2577239
+
+Citation:
+  Thibault Dairay, Eric Lamballais, Sylvain Laizet, John Christos Vassilicos
+  "Numerical dissipation vs. subgrid-scale modelling for large eddy simulation"
+  Journal of Computational Physics 337 (2017) 252-274
+  https://doi.org/10.1016/j.jcp.2017.02.035
+
+Columns:
+  1  time
+  2  kinetic energy Ek = <(u^2+v^2+w^2)/2>
+  3  dissipation epsilon_t = -dEk/dt
+  4  dissipation epsilon = nu * <|grad u|^2>
+  5  enstrophy = 2*nu*epsilon
+  6-8   <u^2>, <v^2>, <w^2>
+  9-17  individual gradient component mean squares
+
+Related workshops:
+  HiOCFD4: https://how4.cenaero.be/content/bs1-dns-taylor-green-vortex-re1600
+  HiOCFD5: https://how5.cenaero.be/content/ws1-dns-taylor-green-vortex-re1600
+
+See also:
+  DeBonis (2013), "Solutions of the Taylor-Green Vortex Problem Using
+  High-Resolution Explicit Finite Difference Methods", AIAA 2013-0382
+  https://ntrs.nasa.gov/citations/20130011044

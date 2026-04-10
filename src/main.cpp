@@ -174,7 +174,7 @@ int main(int argc, char* argv[]) {
         double rho0 = 1.0;
         double p0 = rho0 * V0 * V0 / (gamma_ * M * M);
         double mu = rho0 * V0 / Re;
-        double sipC = 10.0;
+        double sipC = 500.0;
 
         double xmin = 0.0, xmax = 2.0 * M_PI;
         double ymin = 0.0, ymax = 2.0 * M_PI;
@@ -215,7 +215,7 @@ int main(int argc, char* argv[]) {
 
         // Write initial diagnostics
         double enst0 = solver.computeEnstrophy();
-        double eps_enst0 = 2.0 * mu / rho0 * enst0;
+        double eps_enst0 = mu / rho0 * enst0;
         fout << t << "  " << 0.0 << "  " << eps_enst0 << "\n";
         fout.flush();
         std::printf("  t = %8.4f  -dEk/dt = %12.6e  enst_diss = %12.6e\n", t, 0.0, eps_enst0);
@@ -226,10 +226,11 @@ int main(int argc, char* argv[]) {
             double S = solver.maxWavespeed();
             double dt = CFL * h / (S * (2.0 * N + 1.0));
             double nu = mu / rho0;
-            double dt_visc = CFL * h * h / (nu * (2.0 * N + 1.0) * (2.0 * N + 1.0));
             double Np1d = (double)(N + 1);
-            double dt_sip = CFL * h * h / (sipC * Np1d * Np1d * Np1d * Np1d);
-            dt = std::min(dt, std::min(dt_visc, dt_sip));
+            double lambda_visc = (2.0 * N + 1.0) * (2.0 * N + 1.0)
+                               + sipC * Np1d * Np1d;
+            double dt_visc = CFL * h * h / (nu * lambda_visc);
+            dt = std::min(dt, dt_visc);
             if (t + dt > T_final) dt = T_final - t;
 
             solver.timeStep(dt);
@@ -243,7 +244,7 @@ int main(int argc, char* argv[]) {
                 double Ek = solver.computeKineticEnergy();
                 double eps_Ek = -(Ek - Ek_prev) / (t - t_prev);
                 double enst = solver.computeEnstrophy();
-                double eps_enst = 2.0 * mu / rho0 * enst;
+                double eps_enst = mu / rho0 * enst;
 
                 fout << t << "  " << eps_Ek << "  " << eps_enst << "\n";
                 fout.flush();
@@ -268,7 +269,7 @@ int main(int argc, char* argv[]) {
         double L_ref = 1.0;
         double nu = tgv_U0 * L_ref / Re;
         double mu = tgv_rho0 * nu;
-        double sipC = 10.0;
+        double sipC = 500.0;
 
         double xmin = 0.0, xmax = 2.0 * M_PI;
         double ymin = 0.0, ymax = 2.0 * M_PI;

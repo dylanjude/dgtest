@@ -53,7 +53,7 @@ public:
              double xmin, double xmax, double ymin, double ymax,
              double zmin, double zmax,
              const std::string& deviceMode = "mode: 'Serial'",
-             double mu = 0.0, double Pr = 0.72, double sipC = 10.0);
+             double mu = 0.0, double Pr = 0.72, double sipC = 500.0);
 
     // Index into Q/RHS arrays: (ex, ey, ez, var, m, l, k)
     int idx(int ex, int ey, int ez, int var, int m, int l, int k) const;

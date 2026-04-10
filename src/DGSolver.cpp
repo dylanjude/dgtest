@@ -283,11 +283,12 @@ void DGSolver::run(double T, double CFL) {
         double dt = CFL * h / (S * (2.0 * N + 1.0));
         if (viscous_) {
             double nu = mu_;  // kinematic viscosity (rho_ref ~ 1)
-            double dt_visc = CFL * h * h / (nu * (2.0 * N + 1.0) * (2.0 * N + 1.0));
-            // SIP penalty CFL constraint: penalty eigenvalue ~ sipC * (N+1)^4 / h^2
             double Np1d = (double)Np1;
-            double dt_sip = CFL * h * h / (sipC_ * Np1d * Np1d * Np1d * Np1d);
-            dt = std::min(dt, std::min(dt_visc, dt_sip));
+            // Combined viscous + SIP penalty eigenvalue
+            double lambda_visc = (2.0 * N + 1.0) * (2.0 * N + 1.0)
+                               + sipC_ * Np1d * Np1d;
+            double dt_visc = CFL * h * h / (nu * lambda_visc);
+            dt = std::min(dt, dt_visc);
         }
         if (t + dt > T) dt = T - t;
 

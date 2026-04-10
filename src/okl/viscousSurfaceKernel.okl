@@ -66,7 +66,7 @@
       const int ex_R = (ex + 1) % Nx;
       const int elem_R = ez * Nx * Ny + ey * Nx + ex_R;
       const double sn = sx;
-      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+      const double eta_pen = mu * sipC * p_Np1 * p_Np1 * sn * 0.5;
 
       // Step 1: Boundary contractions (cooperative)
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
@@ -226,7 +226,7 @@
       const int ex_L = (ex - 1 + Nx) % Nx;
       const int elem_L = ez * Nx * Ny + ey * Nx + ex_L;
       const double sn = sx;
-      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+      const double eta_pen = mu * sipC * p_Np1 * p_Np1 * sn * 0.5;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
         int i = n;
@@ -382,7 +382,7 @@
       const int ey_T = (ey + 1) % Ny;
       const int elem_T = ez * Nx * Ny + ey_T * Nx + ex;
       const double sn = sy;
-      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+      const double eta_pen = mu * sipC * p_Np1 * p_Np1 * sn * 0.5;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
         int i = n;
@@ -537,7 +537,7 @@
       const int ey_B = (ey - 1 + Ny) % Ny;
       const int elem_B = ez * Nx * Ny + ey_B * Nx + ex;
       const double sn = sy;
-      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+      const double eta_pen = mu * sipC * p_Np1 * p_Np1 * sn * 0.5;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
         int i = n;
@@ -694,7 +694,7 @@
       const int ez_F = (ez + 1) % Nz;
       const int elem_F = ez_F * Nx * Ny + ey * Nx + ex;
       const double sn = sz;
-      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+      const double eta_pen = mu * sipC * p_Np1 * p_Np1 * sn * 0.5;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
         int i = n;
@@ -849,7 +849,7 @@
       const int ez_B = (ez - 1 + Nz) % Nz;
       const int elem_B = ez_B * Nx * Ny + ey * Nx + ex;
       const double sn = sz;
-      const double eta_pen = sipC * p_Np1 * p_Np1 * sn * 0.5;
+      const double eta_pen = mu * sipC * p_Np1 * p_Np1 * sn * 0.5;
 
       for (int n = 0; n < p_surfBlock; ++n; @inner) {
         int i = n;
