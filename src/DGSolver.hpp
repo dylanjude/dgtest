@@ -33,18 +33,25 @@ public:
 
     // OCCA device and memory
     occa::device device;
-    occa::memory o_Q, o_RHS, o_Qtmp, o_k1, o_k2, o_k3, o_k4;
+    occa::memory o_Q, o_RHS;
+    occa::memory o_RKtmp;     // low-storage RK scratch (dQ for 2N, Qtmp for 2R)
     occa::memory o_Phi, o_dPhi, o_PhiL, o_PhiR, o_dPhiL, o_dPhiR, o_wq;
     occa::memory o_elemMaxS;
 
     // OCCA kernels
     occa::kernel volumeK, surfaceK, maxWavespeedK;
     occa::kernel viscousVolumeK, viscousSurfaceK;
-    occa::kernel zeroK, rkStageK, rkFinalK;
+    occa::kernel zeroK, copyK, rkLS2NK, rkLS2RK;
 
     // Viscous parameters
     double mu_, Pr_, sipC_;
     bool viscous_;
+
+    // Time integrator: "forward_euler", "rk33" (2N), or "rk43" (2R)
+    std::string rkScheme_;
+    std::string rkStorage_;  // "2N" or "2R"
+    int rkNumStages_;
+    std::vector<double> rkAlpha_, rkBeta_;
 
     // Timers
     TimerSet timers;
@@ -53,7 +60,8 @@ public:
              double xmin, double xmax, double ymin, double ymax,
              double zmin, double zmax,
              const std::string& deviceMode = "mode: 'Serial'",
-             double mu = 0.0, double Pr = 0.72, double sipC = 500.0);
+             double mu = 0.0, double Pr = 0.72, double sipC = 500.0,
+             const std::string& rkScheme = "rk33");
 
     // Index into Q/RHS arrays: (ex, ey, ez, var, m, l, k)
     int idx(int ex, int ey, int ez, int var, int m, int l, int k) const;
@@ -65,7 +73,7 @@ public:
     // Compute right-hand side (launches GPU kernels)
     void computeRHS();
 
-    // Single RK4 time step (GPU)
+    // Single low-storage RK time step (scheme selected at construction)
     void timeStep(double dt);
 
     // Compute maximum wavespeed across all elements (GPU + host reduce)

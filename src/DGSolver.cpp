@@ -13,11 +13,47 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
                    double xmin_, double xmax_, double ymin_, double ymax_,
                    double zmin_, double zmax_,
                    const std::string& deviceMode,
-                   double mu, double Pr, double sipC)
+                   double mu, double Pr, double sipC,
+                   const std::string& rkScheme)
     : Nx(Nx_), Ny(Ny_), Nz(Nz_), N(N_),
       xmin(xmin_), xmax(xmax_), ymin(ymin_), ymax(ymax_),
       zmin(zmin_), zmax(zmax_),
-      mu_(mu), Pr_(Pr), sipC_(sipC), viscous_(mu > 0.0) {
+      mu_(mu), Pr_(Pr), sipC_(sipC), viscous_(mu > 0.0),
+      rkScheme_(rkScheme) {
+    // Resolve RK scheme -> storage mode + Williamson coefficients
+    if (rkScheme_ == "forward_euler") {
+        rkStorage_ = "2N";
+        rkNumStages_ = 1;
+        rkAlpha_ = {0.0};
+        rkBeta_  = {1.0};
+    } else if (rkScheme_ == "rk33") {
+        rkStorage_ = "2N";
+        rkNumStages_ = 3;
+        rkAlpha_ = {0.0, -5.0/9.0, -153.0/128.0};
+        rkBeta_  = {1.0/3.0, 15.0/16.0, 8.0/15.0};
+    } else if (rkScheme_ == "rk43") {
+        rkStorage_ = "2R";
+        rkNumStages_ = 4;
+        rkAlpha_ = { 0.22008586955364369672,
+                     0.04484127237671819711,
+                    -3.0611449411967481913,
+                     0.0};
+        rkBeta_  = { 0.1040798692751023789,
+                     0.60193913688226105015,
+                     2.975090026884020645,
+                    -2.6811090330413840741};
+    } else {
+        std::fprintf(stderr,
+            "  Warning: unknown rk_scheme '%s', falling back to 'rk33'\n",
+            rkScheme_.c_str());
+        rkScheme_ = "rk33";
+        rkStorage_ = "2N";
+        rkNumStages_ = 3;
+        rkAlpha_ = {0.0, -5.0/9.0, -153.0/128.0};
+        rkBeta_  = {1.0/3.0, 15.0/16.0, 8.0/15.0};
+    }
+    std::printf("  Time integrator: %s (%s low-storage, %d stages)\n",
+                rkScheme_.c_str(), rkStorage_.c_str(), rkNumStages_);
     Np1 = N + 1;
     Np2 = Np1 * Np1;
     Np = Np1 * Np1 * Np1;
@@ -60,13 +96,9 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
     std::printf("  OCCA device: %s\n", device.mode().c_str());
 
     // Allocate device memory
-    o_Q    = device.malloc<double>(totalDOF);
-    o_RHS  = device.malloc<double>(totalDOF);
-    o_Qtmp = device.malloc<double>(totalDOF);
-    o_k1   = device.malloc<double>(totalDOF);
-    o_k2   = device.malloc<double>(totalDOF);
-    o_k3   = device.malloc<double>(totalDOF);
-    o_k4   = device.malloc<double>(totalDOF);
+    o_Q     = device.malloc<double>(totalDOF);
+    o_RHS   = device.malloc<double>(totalDOF);
+    o_RKtmp = device.malloc<double>(totalDOF);  // dQ (2N) or Qtmp (2R)
 
     o_Phi   = device.malloc<double>(Nq * Np1);
     o_dPhi  = device.malloc<double>(Nq * Np1);
@@ -112,9 +144,15 @@ DGSolver::DGSolver(int Nx_, int Ny_, int Nz_, int N_,
         viscousVolumeK  = device.buildKernel(oklDir + "viscousVolumeKernel.okl", "viscousVolumeKernel", props);
         viscousSurfaceK = device.buildKernel(oklDir + "viscousSurfaceKernel.okl", "viscousSurfaceKernel", props);
     }
-    zeroK         = device.buildKernel(oklDir + "rkKernels.okl", "zeroKernel", props);
-    rkStageK      = device.buildKernel(oklDir + "rkKernels.okl", "rkStageKernel", props);
-    rkFinalK      = device.buildKernel(oklDir + "rkKernels.okl", "rkFinalKernel", props);
+    zeroK   = device.buildKernel(oklDir + "rkKernels.okl", "zeroKernel",   props);
+    copyK   = device.buildKernel(oklDir + "rkKernels.okl", "copyKernel",   props);
+    rkLS2NK = device.buildKernel(oklDir + "rkKernels.okl", "rkLS2NKernel", props);
+    rkLS2RK = device.buildKernel(oklDir + "rkKernels.okl", "rkLS2RKernel", props);
+
+    // Zero-initialize the RK scratch buffer. For 2N schemes the first stage
+    // uses alpha=0, and 0*NaN would poison the solution. For 2R schemes Qtmp
+    // is properly initialized from Q inside setInitialCondition.
+    zeroK(totalDOF, o_RKtmp);
 
     // Initialize timers
     timers.setDevice(device);
@@ -196,6 +234,12 @@ void DGSolver::setInitialCondition(StateFunc func) {
 
     // Copy to device
     o_Q.copyFrom(Q.data());
+
+    // 2R schemes carry Qtmp across steps (last stage has alpha=0, so Q = Qtmp
+    // at step end and no copy is needed between steps). Seed Qtmp = Q here.
+    if (rkStorage_ == "2R") {
+        copyK(totalDOF, o_Q, o_RKtmp);
+    }
 }
 
 void DGSolver::computeRHS() {
@@ -227,36 +271,18 @@ void DGSolver::computeRHS() {
 }
 
 void DGSolver::timeStep(double dt) {
-    // RK4 stages on device
-    computeRHS();
-    timers.tick("rkUpdate");
-    rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k1);
-    timers.tock("rkUpdate");
-
-    std::swap(o_Q, o_Qtmp);
-    computeRHS();
-    std::swap(o_Q, o_Qtmp);
-    timers.tick("rkUpdate");
-    rkStageK(totalDOF, dt, 0.5, o_Q, o_RHS, o_Qtmp, o_k2);
-    timers.tock("rkUpdate");
-
-    std::swap(o_Q, o_Qtmp);
-    computeRHS();
-    std::swap(o_Q, o_Qtmp);
-    timers.tick("rkUpdate");
-    rkStageK(totalDOF, dt, 1.0, o_Q, o_RHS, o_Qtmp, o_k3);
-    timers.tock("rkUpdate");
-
-    std::swap(o_Q, o_Qtmp);
-    computeRHS();
-    std::swap(o_Q, o_Qtmp);
-    timers.tick("rkUpdate");
-    rkStageK(totalDOF, dt, 0.0, o_Q, o_RHS, o_Qtmp, o_k4);
-    timers.tock("rkUpdate");
-
-    timers.tick("rkUpdate");
-    rkFinalK(totalDOF, o_Q, o_k1, o_k2, o_k3, o_k4);
-    timers.tock("rkUpdate");
+    for (int stage = 0; stage < rkNumStages_; ++stage) {
+        computeRHS();
+        timers.tick("rkUpdate");
+        if (rkStorage_ == "2N") {
+            rkLS2NK(totalDOF, dt, rkAlpha_[stage], rkBeta_[stage],
+                    o_RHS, o_RKtmp, o_Q);
+        } else {  // 2R
+            rkLS2RK(totalDOF, dt, rkAlpha_[stage], rkBeta_[stage],
+                    o_RHS, o_RKtmp, o_Q);
+        }
+        timers.tock("rkUpdate");
+    }
 }
 
 double DGSolver::maxWavespeed() {
@@ -372,6 +398,30 @@ double DGSolver::computeL2Error(StateFunc exact, int var) {
 
 double DGSolver::computeKineticEnergy() {
     o_Q.copyTo(Q.data());
+
+    // Debug: scan Q for non-finite values
+    {
+        int nbad = 0;
+        double rho_min = 1e30, rho_max = -1e30;
+        for (int e = 0; e < Nelements; ++e) {
+            for (int v = 0; v < 5; ++v) {
+                for (int i = 0; i < Np; ++i) {
+                    double q = Q[e * 5 * Np + v * Np + i];
+                    if (!std::isfinite(q)) {
+                        if (nbad < 3)
+                            std::fprintf(stderr, "  BAD: elem=%d var=%d mode=%d val=%g\n", e, v, i, q);
+                        nbad++;
+                    }
+                    if (v == 0) {
+                        rho_min = std::min(rho_min, q);
+                        rho_max = std::max(rho_max, q);
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "  Q scan: nbad=%d rho_mode0_min=%g rho_mode0_max=%g\n",
+                     nbad, rho_min, rho_max);
+    }
 
     double Ek = 0.0;
     std::vector<double> temp1(Nq * Np2);

@@ -3,11 +3,14 @@
 
 case      tgv
 device    CUDA
-Nx        8
-Ny        8
-Nz        8
+Nx        4
+Ny        4
+Nz        4
 N         3
 CFL       0.1
+
+# Time integrator: forward_euler | rk33 (2N, 3-stage 3rd order) | rk43 (2R, 4-stage 3rd order)
+rk_scheme rk33
 
 # Taylor-Green Vortex parameters
 Re        1600

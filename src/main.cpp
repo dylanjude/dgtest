@@ -156,6 +156,7 @@ int main(int argc, char* argv[]) {
     int N   = getInt(params, "N", 3);
     double CFL = getDouble(params, "CFL", 0.1);
     double Pr  = getDouble(params, "Pr", 0.72);
+    std::string rkScheme = getString(params, "rk_scheme", "rk33");
 
     std::string deviceMode;
     if (deviceName == "CUDA")
@@ -181,7 +182,8 @@ int main(int argc, char* argv[]) {
                     xmin, xmax, ymin, ymax, zmin, zmax);
         std::printf("  T_final = %.2f, CFL = %.3f\n", T_final, CFL);
 
-        DGSolver solver(Nx, Ny, Nz, N, xmin, xmax, ymin, ymax, zmin, zmax, deviceMode);
+        DGSolver solver(Nx, Ny, Nz, N, xmin, xmax, ymin, ymax, zmin, zmax,
+                        deviceMode, 0.0, 0.72, 500.0, rkScheme);
 
         solver.setInitialCondition([](double x, double y, double /*z*/, double* q) {
             vortexExact(x, y, 0.0, q);
@@ -236,7 +238,7 @@ int main(int argc, char* argv[]) {
         std::printf("  T_final = %.2f, CFL = %.3f\n", T_final, CFL);
 
         DGSolver solver(Nx, Ny, Nz, N, xmin, xmax, ymin, ymax, zmin, zmax,
-                        deviceMode, mu, Pr, sipC);
+                        deviceMode, mu, Pr, sipC, rkScheme);
 
         solver.setInitialCondition([&](double x, double y, double z, double* q) {
             tgvInit(x, y, z, V0, rho0, p0, q);
@@ -328,7 +330,7 @@ int main(int argc, char* argv[]) {
         std::printf("  T_final = %.2f, CFL = %.3f\n", T_final, CFL);
 
         DGSolver solver(Nx, Ny, Nz, N, xmin, xmax, ymin, ymax, zmin, zmax,
-                        deviceMode, mu, Pr, sipC);
+                        deviceMode, mu, Pr, sipC, rkScheme);
 
         solver.setInitialCondition([&](double x, double y, double z, double* q) {
             tgvExact(x, y, z, 0.0, nu, q);

@@ -1,20 +1,19 @@
 // ============================================================================
-// rkKernels.okl — Classical 4th-order Runge-Kutta (RK4) time integration
+// rkKernels.okl — Low-storage Runge-Kutta time integration
 //
-// RK4 advances the ODE  dQ/dt = RHS(Q)  from time t to t + dt using:
+// Two storage modes (ported from dgx3d):
+//   * 2N: Williamson two-register. Stage update:
+//           dQ  = alpha*dQ + dt*rhs
+//           Q  += beta*dQ
+//     Schemes: forward Euler (1 stage), RK33-LS (3 stages, 3rd order).
 //
-//   k1 = dt * RHS(Q)
-//   k2 = dt * RHS(Q + 0.5*k1)
-//   k3 = dt * RHS(Q + 0.5*k3)
-//   k4 = dt * RHS(Q + k3)
-//   Q_new = Q + (k1 + 2*k2 + 2*k3 + k4) / 6
+//   * 2R: Two-register low-storage (Kennedy et al.). Stage update:
+//           Qtmp += dt*beta*rhs
+//           Q     = Qtmp + dt*alpha*rhs
+//     Scheme: RK43-LS (4 stages, 3rd order; larger stability region).
 //
-// These kernels are point-wise operations on the global DOF array
-// (Nelements * 5 * Np entries).  They know nothing about elements,
-// modes, or physics — they just operate on flat arrays.
-//
-// The @tile directive splits the loop into @outer (thread blocks) and
-// @inner (threads within a block) with 256 threads per block.
+// Sign convention: dg2d stores dQ/dt = +rhs (dgx3d uses dQ/dt + rhs = 0,
+// so the signs on rhs are flipped here relative to the reference port).
 // ============================================================================
 
 // Zero an array (used to clear RHS before each RK stage)
@@ -24,36 +23,37 @@
   }
 }
 
-// RK stage kernel: computes one intermediate stage.
-//   k_stage[n] = dt * RHS[n]               (store the stage derivative)
-//   Qtmp[n]    = Q[n] + a * dt * RHS[n]    (advance to the evaluation point)
-//
-// The parameter 'a' controls how far to step:
-//   Stage 1 (k1): a = 0.5  ->  Qtmp = Q + 0.5*dt*RHS  (midpoint)
-//   Stage 2 (k2): a = 0.5  ->  Qtmp = Q + 0.5*dt*RHS  (midpoint again)
-//   Stage 3 (k3): a = 1.0  ->  Qtmp = Q + dt*RHS      (full step)
-//   Stage 4 (k4): a = 0.0  ->  Qtmp unused (just stores k4 = dt*RHS)
-@kernel void rkStageKernel(const int N, const double dt, const double a,
-                           @restrict const double *Q,
-                           @restrict const double *RHS_in,
-                           @restrict double *Qtmp,
-                           @restrict double *k_stage) {
+// 2N storage: dQ = alpha*dQ + dt*rhs;  Q += beta*dQ
+@kernel void rkLS2NKernel(const int N, const double dt,
+                          const double alpha, const double beta,
+                          @restrict const double *RHS_in,
+                          @restrict double *dQ,
+                          @restrict double *Q) {
   for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
-    const double r = RHS_in[n];
-    k_stage[n] = dt * r;
-    Qtmp[n] = Q[n] + a * dt * r;
+    const double dq = alpha * dQ[n] + dt * RHS_in[n];
+    dQ[n] = dq;
+    Q[n] += beta * dq;
   }
 }
 
-// RK final update: combine the four stages with the standard RK4 weights.
-//   Q[n] += (k1 + 2*k2 + 2*k3 + k4) / 6
-@kernel void rkFinalKernel(const int N,
-                           @restrict double *Q,
-                           @restrict const double *k1,
-                           @restrict const double *k2,
-                           @restrict const double *k3,
-                           @restrict const double *k4) {
+// 2R storage: Qtmp += dt*beta*rhs;  Q = Qtmp + dt*alpha*rhs
+@kernel void rkLS2RKernel(const int N, const double dt,
+                          const double alpha, const double beta,
+                          @restrict const double *RHS_in,
+                          @restrict double *Qtmp,
+                          @restrict double *Q) {
   for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
-    Q[n] += (k1[n] + 2.0 * k2[n] + 2.0 * k3[n] + k4[n]) / 6.0;
+    const double r = RHS_in[n];
+    Qtmp[n] += dt * beta * r;
+    Q[n] = Qtmp[n] + dt * alpha * r;
+  }
+}
+
+// Copy src -> dst (used to initialize Qtmp = Q once for 2R schemes)
+@kernel void copyKernel(const int N,
+                        @restrict const double *src,
+                        @restrict double *dst) {
+  for (int n = 0; n < N; ++n; @tile(256, @outer, @inner)) {
+    dst[n] = src[n];
   }
 }
